@@ -35,10 +35,14 @@ Amazon S3 API Reference (GET with a range, PUT, GET `?lifecycle`, list objects, 
 | Platform | Unit tests, clean Blade project | Live tests |
 |---|---|---|
 | macOS arm64 | verified locally (released macOS archive) | verified locally (Docker Desktop, both servers) |
-| Linux x86_64 | verified locally: released Linux archive, `scripts/check.sh` from a clean copy in a linux/amd64 container under emulation | verified locally: `tests/live.ok` and the quickstart through `blade run` in a linux/amd64 container sharing MinIO's network; `scripts/live-test.sh` itself runs on `ubuntu-24.04` in CI, which has not run yet |
+| Linux x86_64 | verified locally: released Linux archive, `scripts/check.sh` from a clean copy in a linux/amd64 container under emulation | verified locally: `tests/live.ok` and the quickstart through `blade run` in a linux/amd64 container sharing MinIO's network; and `scripts/live-test.sh` (both servers) in CI on `ubuntu-24.04` |
 
-CI: the workflow is [.github/workflows/ci.yml](.github/workflows/ci.yml). It has not run yet:
-the repository is not published. Its link goes here once it is.
+CI: [.github/workflows/ci.yml](.github/workflows/ci.yml), on every pull request and on pushes
+to `main` and `work/**`: one job for format, check, lint, unit tests, the README quickstart and
+the clean Blade project, and one live job per server (MinIO, Versity gateway) that also runs
+the quickstart through `blade run`. First green run:
+[actions/runs/47210079655](https://github.com/Okkama-lang/okkama-s3/actions/runs/47210079655).
+The package has no native code, so there is no native job.
 
 ## Install
 
