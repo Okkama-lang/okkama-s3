@@ -476,3 +476,53 @@ enum InvalidPresign is Error = (
     // The expiry, in seconds, is outside 1..604800 (seven days).
     expiry(seconds is int)
 );
+
+test "SigV4 encoding keeps only the unreserved bytes; a path keeps its slashes" {
+    test.is(AwsEncoded("a b/c~d").string(), "a%20b%2Fc~d");
+    test.is(AwsEncoded("\u{fc}+=").string(), "%C3%BC%2B%3D");
+    test.is(AwsPathEncoded("/bucket/a b/\u{1234}").string(), "/bucket/a%20b/%E1%88%B4");
+}
+
+test "a signing time keeps whole seconds in both spellings" {
+    let time = SigningTime(Instant(Duration(seconds: rat(1440938160999, 1000))));
+    test.is(time.stamp(), "20150830T123600Z");
+    test.is(time.day(), "20150830");
+    test.is(time.instant().string(), "2015-08-30T12:36:00Z");
+}
+
+test "a canonical request sorts its query by encoded name, then value, and joins repeated fields" {
+    let request = CanonicalRequest(
+        method: "GET",
+        path: "/",
+        query: [
+            QueryPair(name: "b", value: "2"),
+            QueryPair(name: "a-b", value: "1"),
+            QueryPair(name: "a", value: "z"),
+            QueryPair(name: "a", value: "y")
+        ],
+        headers: [
+            Header(name: "X-B", value: " one  two "),
+            Header(name: "Host", value: "h"),
+            Header(name: "x-b", value: "three")
+        ],
+        payload: EMPTY_PAYLOAD
+    );
+    test.is(request.query_string(), "a=y&a=z&a-b=1&b=2");
+    test.is(request.signed_headers(), "host;x-b");
+    test.text(
+        request.string(),
+        "GET\n/\na=y&a=z&a-b=1&b=2\nhost:h\nx-b:one two,three\n\nhost;x-b\n" + EMPTY_PAYLOAD
+    );
+}
+
+test "credentials hide their key id, secret and token" {
+    let short = Credentials(access_key: "id", secret_key: "s");
+    test.is(short.string(), "Credentials(access key ..., secret redacted)");
+    test.is(short.token(), Maybe<string>.none);
+    let scope = SigningScope(
+        time: SigningTime(Instant(Duration(seconds: 0.rat()))),
+        region: "r",
+        service: "s3"
+    );
+    test.is(short.credential(scope), "id/19700101/r/s3/aws4_request");
+}

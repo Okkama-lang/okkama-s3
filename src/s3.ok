@@ -829,7 +829,7 @@ object BytesPayload does Payload {
 
     // The bytes as a body.
     opening() is BodyOpening {
-        ByteBody(bytes);
+        MemoryBody(bytes: bytes).opening();
     }
 }
 
@@ -856,7 +856,7 @@ object TextPayload does Payload {
 
     // The text as a body.
     opening() is BodyOpening {
-        ByteBody(Utf8Encoded(text).bytes());
+        MemoryBody(bytes: Utf8Encoded(text).bytes()).opening();
     }
 }
 
@@ -942,6 +942,79 @@ hidden object FileBodyReading does BodyReading {
 
     close() is void {
         file.close();
+    }
+}
+
+// Bytes in memory as a body: up to PIECE bytes written whole with the
+// request head, more sent in pieces.
+hidden object MemoryBody {
+    has bytes is @byte;
+
+    MemoryBody(:bytes);
+
+    opening() is BodyOpening {
+        if bytes.size() <= PIECE {
+            ByteBody(bytes);
+        }
+        else {
+            PiecedBody(bytes);
+        }
+    }
+}
+
+// Bytes in memory as a body sent in pieces, for parts: a body the client
+// may write whole with its head (ByteBody) was measured to keep memory
+// growing by about one part per request over a long multipart upload; this
+// one stays flat.
+hidden object PiecedBody does BodyOpening {
+    has bytes is @byte;
+
+    PiecedBody(bytes is @byte) {
+        self.bytes = bytes;
+    }
+
+    length() is int {
+        bytes.size();
+    }
+
+    replayable() is bool {
+        true;
+    }
+
+    contained() is Maybe<@byte> {
+        Maybe<@byte>.none;
+    }
+
+    reading() is BodyReading {
+        PiecedReading(bytes: bytes, offset: Atomic(0), shut: Atomic(false));
+    }
+}
+
+// One pass over a PiecedBody.
+hidden object PiecedReading does BodyReading {
+    has bytes is @byte;
+    has offset is Atomic<int>;
+    has shut is Atomic<bool>;
+
+    PiecedReading(:bytes, :offset, :shut);
+
+    async bytes(limit is int) is @byte {
+        let start = offset.value();
+        let end = if bytes.size() - start < limit: bytes.size() else: start + limit;
+        offset.replace(end);
+        bytes.slice(start, end);
+    }
+
+    trailers() is Headers {
+        Headers();
+    }
+
+    closed() is bool {
+        shut.value();
+    }
+
+    close() is void {
+        shut.replace(true);
     }
 }
 
@@ -1188,7 +1261,7 @@ object MultipartUpload {
             ],
             empty,
             Sha256(bytes).hex(),
-            ByteBody(bytes)
+            MemoryBody(bytes: bytes).opening()
         );
         await S3Answer(page: page).checked();
         UploadedPart(
@@ -1275,4 +1348,59 @@ hidden object PartReading {
         }
         buffer.content().bytes();
     }
+}
+
+test "an endpoint must be a plain http or https URL and a bucket name a plain name" {
+    let credentials = Credentials(access_key: "id", secret_key: "secret");
+    test.is(
+        test.throws(S3Error) {
+            ObjectStorage(endpoint: "ftp://example.test", credentials: credentials);
+        },
+        S3Error.invalid("endpoint must be an http or https URL")
+    );
+    test.is(
+        test.throws(S3Error) {
+            ObjectStorage(endpoint: "https://example.test/?a=1", credentials: credentials);
+        },
+        S3Error.invalid("endpoint must not have a query")
+    );
+    let storage = ObjectStorage(endpoint: "https://example.test", credentials: credentials);
+    test.is(
+        test.throws(S3Error) {
+            storage.bucket("ab");
+        },
+        S3Error.invalid("bucket names have 3 to 63 characters")
+    );
+    test.is(
+        test.throws(S3Error) {
+            storage.bucket("a/b/c");
+        },
+        S3Error.invalid("bucket names have no slash")
+    );
+    test.is(storage.bucket("photos").string(), "photos");
+}
+
+async test "a body in memory goes out whole when small and in pieces when large" {
+    let small = MemoryBody(bytes: [byte(1), byte(2)]).opening();
+    test.is(small.contained(), Maybe.some([byte(1), byte(2)]));
+    let large = (0..PIECE + 5).map() -> n {
+        byte(n % 3);
+    };
+    let pieced = MemoryBody(bytes: large).opening();
+    test.is(pieced.contained(), Maybe<@byte>.none);
+    test.is(pieced.length(), PIECE + 5);
+    let reading = pieced.reading();
+    test.is((await reading.bytes(PIECE)).size(), PIECE);
+    test.is(await reading.bytes(PIECE), large.drop(PIECE));
+    test.is(await reading.bytes(PIECE), []);
+    reading.close();
+    test.ok(reading.closed());
+}
+
+test "parts list themselves for CompleteMultipartUpload, escaped" {
+    test.is(
+        UploadedPart(number: 3, etag: "a<&>b").xml(),
+        "<Part><PartNumber>3</PartNumber><ETag>&quot;a&lt;&amp;&gt;b&quot;</ETag></Part>"
+    );
+    test.is(ETag("\"abc-2\"").string(), "abc-2");
 }
