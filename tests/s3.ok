@@ -1,0 +1,657 @@
+module suite/s3;
+
+// The S3 client without a network: a scripted Exchanging answers each
+// request and remembers it, so these tests see exactly what goes on the wire.
+//
+// The first tests are the worked examples of the Amazon S3 API Reference
+// ("Signature Calculations for the Authorization Header: Transferring Payload
+// in a Single Chunk" and "Authenticating Requests: Using Query Parameters"):
+// requests to examplebucket.s3.amazonaws.com on 2013-05-24 with the
+// documented example key AKIAIOSFODNN7EXAMPLE. They check the S3 side of
+// signing that the generic suite (tests/sigv4_vectors.ok) does not: the
+// virtual-host URL, the key path, the x-amz-content-sha256 field and the
+// presigned URL.
+
+import "src/s3" take ObjectStorage, Bucket, UrlStyle, S3Error, BytesPayload, TextPayload,
+    FilePayload, ObjectInfo;
+import "fs/temp" take TemporaryDirectory;
+import "fs/file" take File, FileMode;
+import "src/signing" take Credentials, EnvironmentCredentials, MissingCredentials, QueryPair,
+    InvalidPresign, EMPTY_PAYLOAD;
+import "http/client_request" take HttpDirectRequest;
+import "http/exchange" take Exchanging, ClientResponse, ExchangeDetails;
+import "http/message" take Request, Response;
+import "http/method" take Method, MethodName;
+import "http/header" take Header, Headers;
+import "http/body" take ByteBody;
+import "http/status" take StatusCode;
+import "http/version" take HttpVersion;
+import "net/stream" take ConnectionEndpoints;
+import "net/endpoint" take IpEndpoint;
+import "net/ip" take IpAddress;
+import "io/stream" take AsyncReading;
+import "io/buffer" take ByteBuffer;
+import "async/atomic" take Atomic;
+import "testing/time" take ManualClock;
+import "time/rfc3339" take Rfc3339;
+import "time/duration" take Duration;
+import "digest/sha2" take Sha256;
+import "encoding/utf" take Utf8Encoded, Utf8Decoded;
+import "os/environment" take Environment;
+
+// The example credentials of the S3 API Reference.
+const EXAMPLE_KEY = "AKIAIOSFODNN7EXAMPLE";
+
+// Their documented secret (not a real one).
+const EXAMPLE_SECRET = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
+
+// An answer the scripted server gives: a status, head fields and a body.
+object Answer {
+    has code is int;
+    has fields is @Header;
+    has body is string;
+
+    // code with fields and body.
+    Answer(:code, :fields, :body);
+
+    // A 200 with fields and no body.
+    Answer(code is int, fields is @Header) {
+        self.code = code;
+        self.fields = fields;
+        body = "";
+    }
+
+    // The answer to request.
+    response(request is Request) is ClientResponse {
+        let ends is ConnectionEndpoints<IpEndpoint> = ConnectionEndpoints(
+            local: IpEndpoint(IpAddress("127.0.0.1"), 40000),
+            remote: IpEndpoint(IpAddress("127.0.0.1"), 9000)
+        );
+        let headers = fields.reduce(Headers()) -> all, field {
+            all.addition(field);
+        };
+        ClientResponse(
+            request: request,
+            response: Response(
+                status: StatusCode(code).status(),
+                headers: headers,
+                body: ByteBody(Utf8Encoded(body).bytes())
+            ),
+            details: ExchangeDetails(endpoints: ends, version: HttpVersion.http_1_1)
+        );
+    }
+}
+
+// A request as the scripted server saw it.
+object Seen {
+    has method is string;
+    has url is string;
+    has headers is Headers;
+    has body is @byte;
+
+    // What arrived.
+    Seen(:method, :url, :headers, :body);
+
+    // "METHOD url".
+    string() is string {
+        method + " " + url;
+    }
+
+    // A head field's value, "" when absent.
+    field(name is string) is string {
+        headers.maybe(name).text() else "";
+    }
+
+    // The body.
+    body() is @byte {
+        body;
+    }
+}
+
+// A server that answers from a script, in order, and remembers every request
+// in the form HttpClient sends it.
+object Scripted does Exchanging {
+    has answers is Atomic<@Answer>;
+    has seen is Atomic<@Seen>;
+
+    // A server that will give answers, one per request.
+    Scripted(answers is @Answer) {
+        self.answers = Atomic(answers);
+        let none_yet is @Seen = [];
+        seen = Atomic(none_yet);
+    }
+
+    // The next answer; a request beyond the script is a test failure.
+    async response(origin is Request) is ClientResponse {
+        // As HttpClient puts it on the wire: origin-form target, Host checked
+        // against the URL, Content-Length added.
+        let request = HttpDirectRequest(origin).request();
+        let reading = request.body().reading();
+        let buffer = ByteBuffer();
+        defer buffer.closing().close();
+        loop {
+            let piece = await reading.bytes(65536);
+            last if piece.size() == 0;
+            buffer.writing().write(piece);
+        }
+        reading.close();
+        seen.replace(
+            seen.value() + [
+                Seen(
+                    method: MethodName(request::Head::method).string(),
+                    url: request::Head::target.string(),
+                    headers: request::Head::headers,
+                    body: buffer.content().bytes()
+                )
+            ]
+        );
+        let left = answers.value();
+        confirm left.size() > 0
+            else panic "the script has no answer for " + request::Head::target.string();
+        answers.replace(left.drop(1));
+        left[0].response(request);
+    }
+
+    // The requests seen, in order.
+    requests() is @Seen {
+        seen.value();
+    }
+}
+
+// A stream of size bytes that fails once more than fail_after were read.
+object BrokenSource does AsyncReading {
+    has size is int;
+    has fail_after is int;
+    has read is Atomic<int>;
+
+    // size bytes, failing past fail_after.
+    BrokenSource(size is int, fail_after is int) {
+        self.size = size;
+        self.fail_after = fail_after;
+        read = Atomic(0);
+    }
+
+    // Zeros, then SourceBroke.
+    async bytes(limit is int) is @byte {
+        let done = read.value();
+        confirm done < fail_after else throw SourceBroke.midway(done);
+        let count = if size - done < limit: size - done else: limit;
+        read.replace(done + count);
+        (0..count).map() -> n {
+            byte(0);
+        };
+    }
+}
+
+// The failure a BrokenSource gives.
+enum SourceBroke is Error = (
+    // It broke after at bytes.
+    midway(at is int)
+);
+
+// Storage at AWS's example endpoint, on 2013-05-24 at midnight UTC.
+object Example {
+    has server is Scripted;
+
+    // The example storage over server.
+    Example(:server);
+
+    // examplebucket, virtual-host style.
+    bucket() is Bucket {
+        self.storage().bucket("examplebucket");
+    }
+
+    // The storage.
+    storage() is ObjectStorage {
+        ObjectStorage(
+            endpoint: "https://s3.amazonaws.com",
+            credentials: Credentials(access_key: EXAMPLE_KEY, secret_key: EXAMPLE_SECRET),
+            region: "us-east-1",
+            http: server,
+            clock: ManualClock(start: Rfc3339("2013-05-24T00:00:00Z").instant()),
+            style: UrlStyle.virtual_host
+        );
+    }
+}
+
+// Storage at a local test endpoint, path style.
+object Local {
+    has server is Scripted;
+
+    // The local storage over server.
+    Local(:server);
+
+    // The bucket "photos".
+    bucket() is Bucket {
+        ObjectStorage(
+            endpoint: "http://127.0.0.1:9000",
+            credentials: Credentials(access_key: "test-access", secret_key: "test-secret-value"),
+            http: server,
+            clock: ManualClock(start: Rfc3339("2026-12-04T10:00:00Z").instant())
+        ).bucket("photos");
+    }
+}
+
+async test "S3 example: GET Object with a Range" {
+    let server = Scripted(
+        [Answer(code: 206, fields: [Header(name: "Content-Length", value: "10")])]
+    );
+    let nothing is @QueryPair = [];
+    await Example(server: server).storage().exchange(
+        Method.get,
+        "examplebucket",
+        "test.txt",
+        nothing,
+        [Header(name: "Range", value: "bytes=0-9")],
+        EMPTY_PAYLOAD,
+        ByteBody([])
+    );
+    let sent = server.requests()[0];
+    test.is(sent.string(), "GET /test.txt");
+    test.is(sent.field("Host"), "examplebucket.s3.amazonaws.com");
+    test.is(
+        sent.field("Authorization"),
+        "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request, SignedHeaders=host;range;x-amz-content-sha256;x-amz-date, Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41"
+    );
+}
+
+async test "S3 example: PUT Object" {
+    let server = Scripted([Answer(code: 200, fields: [Header(name: "ETag", value: "\"x\"")])]);
+    let nothing is @QueryPair = [];
+    let body = Utf8Encoded("Welcome to Amazon S3.").bytes();
+    await Example(server: server).storage().exchange(
+        Method.put,
+        "examplebucket",
+        "test$file.text",
+        nothing,
+        [
+            Header(name: "Date", value: "Fri, 24 May 2013 00:00:00 GMT"),
+            Header(name: "x-amz-storage-class", value: "REDUCED_REDUNDANCY")
+        ],
+        Sha256(body).hex(),
+        ByteBody(body)
+    );
+    let sent = server.requests()[0];
+    test.is(sent.string(), "PUT /test%24file.text");
+    test.is(
+        sent.field("x-amz-content-sha256"),
+        "44ce7dd67c959e0d3524ffac1771dfbba87d2b6b4b4e99e42034a8b803f8b072"
+    );
+    test.is(
+        sent.field("Authorization"),
+        "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request, SignedHeaders=date;host;x-amz-content-sha256;x-amz-date;x-amz-storage-class, Signature=98ad721746da40c64f1a55b78f14c238d841ea1380cd77a1b5971af0ece108bd"
+    );
+    test.is(sent.body(), body);
+}
+
+async test "S3 example: GET Bucket Lifecycle and GET Bucket (list objects)" {
+    let server = Scripted([Answer(code: 200, fields: []), Answer(code: 200, fields: [])]);
+    let storage = Example(server: server).storage();
+    let empty_list is @Header = [];
+    await storage.exchange(
+        Method.get,
+        "examplebucket",
+        "",
+        [QueryPair(name: "lifecycle", value: "")],
+        empty_list,
+        EMPTY_PAYLOAD,
+        ByteBody([])
+    );
+    await storage.exchange(
+        Method.get,
+        "examplebucket",
+        "",
+        [QueryPair(name: "max-keys", value: "2"), QueryPair(name: "prefix", value: "J")],
+        empty_list,
+        EMPTY_PAYLOAD,
+        ByteBody([])
+    );
+    let lifecycle = server.requests()[0];
+    test.is(lifecycle.string(), "GET /?lifecycle=");
+    test.ok(
+        lifecycle.field("Authorization").ends_with(
+            "SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=fea454ca298b7da1c68078a5d1bdbfbbe0d65c699e0f91ac7a200a0136783543"
+        )
+    );
+    let listing = server.requests()[1];
+    test.is(listing.string(), "GET /?max-keys=2&prefix=J");
+    test.ok(
+        listing.field("Authorization").ends_with(
+            "Signature=34b48302e7b5fa45bde8084f4b7868a86f0a534bc59db6670ed5711ef69dc6f7"
+        )
+    );
+}
+
+test "S3 example: a presigned GET for 86400 seconds" {
+    let empty_list is @Answer = [];
+    let url = Example(server: Scripted(empty_list)).bucket().presigned_get(
+        "test.txt",
+        Duration(seconds: 86400.rat())
+    );
+    test.is(
+        url,
+        "https://examplebucket.s3.amazonaws.com/test.txt?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20130524%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20130524T000000Z&X-Amz-Expires=86400&X-Amz-SignedHeaders=host&X-Amz-Signature=aeeed9bbccd4d02ee5c0109b86d86835f995330da4c265957d157751f604d404"
+    );
+}
+
+test "a presigned URL lives one second to seven days" {
+    let empty_list is @Answer = [];
+    let bucket = Example(server: Scripted(empty_list)).bucket();
+    test.is(
+        test.throws(InvalidPresign) {
+            bucket.presigned_get("a", Duration(seconds: 0.rat()));
+        },
+        InvalidPresign.expiry(0)
+    );
+    test.is(
+        test.throws(InvalidPresign) {
+            bucket.presigned_put("a", Duration(seconds: 604801.rat()));
+        },
+        InvalidPresign.expiry(604801)
+    );
+    test.ok(
+        bucket.presigned_put("a", Duration(seconds: 604800.rat())).contains("X-Amz-Expires=604800")
+    );
+}
+
+async test "put sends the body, its hash, its type and metadata, path style, the key encoded" {
+    let server = Scripted([Answer(code: 200, fields: [Header(name: "ETag", value: "\"abc123\"")])]);
+    let etag = await Local(server: server).bucket().put(
+        key: "albums/2026 summer/ü+1.jpg",
+        payload: BytesPayload(bytes: [byte(1), byte(2), byte(3)], media_type: "image/jpeg"),
+        metadata: ["Camera": "x100", "place": "Riga"]
+    );
+    test.is(etag, "abc123");
+    let sent = server.requests()[0];
+    test.is(sent.string(), "PUT /photos/albums/2026%20summer/%C3%BC%2B1.jpg");
+    test.is(sent.field("Host"), "127.0.0.1:9000");
+    test.is(sent.field("Content-Type"), "image/jpeg");
+    test.is(sent.field("Content-Length"), "3");
+    test.is(sent.field("x-amz-meta-camera"), "x100");
+    test.is(sent.field("x-amz-meta-place"), "Riga");
+    test.is(sent.field("x-amz-content-sha256"), Sha256([byte(1), byte(2), byte(3)]).hex());
+    test.is(sent.field("x-amz-date"), "20261204T100000Z");
+    test.ok(
+        sent.field("Authorization").contains(
+            "Credential=test-access/20261204/us-east-1/s3/aws4_request, SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date;x-amz-meta-camera;x-amz-meta-place, Signature="
+        )
+    );
+    test.is(sent.body(), [byte(1), byte(2), byte(3)]);
+}
+
+async test "a refusal carries the S3 error code, message and request id" {
+    let missing = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>NoSuchKey</Code><Message>The specified key does not exist.</Message><Key>a</Key><RequestId>R1</RequestId></Error>";
+    let server = Scripted([
+        Answer(
+            code: 404,
+            fields: [Header(name: "Content-Type", value: "application/xml")],
+            body: missing
+        ),
+        Answer(code: 403, fields: [Header(name: "x-amz-request-id", value: "R2")])
+    ]);
+    let bucket = Local(server: server).bucket();
+    let refused = test.throws(S3Error) {
+        await bucket.get("a");
+    };
+    test.is(refused, S3Error.refused(404, "NoSuchKey", "The specified key does not exist.", "R1"));
+    let bare = test.throws(S3Error) {
+        await bucket.delete("a");
+    };
+    test.is(bare, S3Error.refused(403, "", "", "R2"));
+}
+
+async test "head answers none for a missing key and the object's facts otherwise" {
+    let server = Scripted([
+        Answer(code: 404, fields: []),
+        Answer(
+            code: 200,
+            fields: [
+                Header(name: "Content-Length", value: "42"),
+                Header(name: "ETag", value: "\"e1\""),
+                Header(name: "Content-Type", value: "text/plain"),
+                Header(name: "Last-Modified", value: "Fri, 04 Dec 2026 10:00:00 GMT"),
+                Header(name: "x-amz-meta-owner", value: "ada")
+            ]
+        )
+    ]);
+    let bucket = Local(server: server).bucket();
+    test.is(await bucket.head("gone"), Maybe<ObjectInfo>.none);
+    match await bucket.head("here") {
+        case Maybe.some(info) {
+            test.is(info.size(), 42);
+            test.is(info.etag(), "e1");
+            test.is(info.media_type(), "text/plain");
+            test.is(info.modified().string(), "2026-12-04T10:00:00Z");
+            test.is(info.metadata(), ["owner": "ada"]);
+        }
+        case Maybe.none {
+            test.fail("no head");
+        }
+    }
+    test.is(server.requests()[0].string(), "HEAD /photos/gone");
+}
+
+async test "a listing walks every page through continuation tokens" {
+    let page_one = "<ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><IsTruncated>true</IsTruncated><NextContinuationToken>t/1+=</NextContinuationToken><Contents><Key>a</Key><Size>1</Size><ETag>&quot;e&quot;</ETag><LastModified>2026-12-04T10:00:00.000Z</LastModified></Contents><Contents><Key>b</Key><Size>2</Size><ETag>&quot;e&quot;</ETag><LastModified>2026-12-04T10:00:00.000Z</LastModified></Contents></ListBucketResult>";
+    let page_two = "<ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><IsTruncated>false</IsTruncated><Contents><Key>c</Key><Size>3</Size><ETag>&quot;e&quot;</ETag><LastModified>2026-12-04T10:00:00.000Z</LastModified></Contents></ListBucketResult>";
+    let server = Scripted(
+        [
+            Answer(code: 200, fields: [], body: page_one),
+            Answer(code: 200, fields: [], body: page_two)
+        ]
+    );
+    let keys = Atomic("");
+    for await Local(server: server).bucket().objects(prefix: "", page_size: 2) -> entry {
+        keys.replace(keys.value() + entry.key() + entry.size().string() + " ");
+    }
+    test.is(keys.value(), "a1 b2 c3 ");
+    test.is(server.requests().size(), 2);
+    test.is(server.requests()[0].string(), "GET /photos?list-type=2&max-keys=2&prefix=");
+    test.is(
+        server.requests()[1].string(),
+        "GET /photos?continuation-token=t%2F1%2B%3D&list-type=2&max-keys=2&prefix="
+    );
+}
+
+// The XML of a started multipart upload.
+const STARTED = "<InitiateMultipartUploadResult><Bucket>photos</Bucket><Key>big</Key><UploadId>U-1</UploadId></InitiateMultipartUploadResult>";
+
+async test "a multipart upload sends its parts in order and completes them" {
+    let server = Scripted([
+        Answer(code: 200, fields: [], body: STARTED),
+        Answer(code: 200, fields: [Header(name: "ETag", value: "\"p1\"")]),
+        Answer(code: 200, fields: [Header(name: "ETag", value: "\"p2\"")]),
+        Answer(
+            code: 200,
+            fields: [],
+            body: "<CompleteMultipartUploadResult><ETag>&quot;whole-2&quot;</ETag></CompleteMultipartUploadResult>"
+        )
+    ]);
+    let source = BrokenSource(size: 5242880 + 10, fail_after: 99999999);
+    let etag = await Local(server: server).bucket().upload(
+        key: "big",
+        source: source,
+        part_size: 5242880
+    );
+    test.is(etag, "whole-2");
+    let sent = server.requests().map() -> seen {
+        seen.string();
+    };
+    test.is(
+        sent,
+        [
+            "POST /photos/big?uploads=",
+            "PUT /photos/big?partNumber=1&uploadId=U-1",
+            "PUT /photos/big?partNumber=2&uploadId=U-1",
+            "POST /photos/big?uploadId=U-1"
+        ]
+    );
+    test.is(server.requests()[1].body().size(), 5242880);
+    test.is(server.requests()[2].body().size(), 10);
+    test.is(
+        Utf8Decoded(server.requests()[3].body()).string(),
+        "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>&quot;p1&quot;</ETag></Part><Part><PartNumber>2</PartNumber><ETag>&quot;p2&quot;</ETag></Part></CompleteMultipartUpload>"
+    );
+}
+
+async test "a source failing mid-upload aborts the upload and is thrown again" {
+    let server = Scripted([
+        Answer(code: 200, fields: [], body: STARTED),
+        Answer(code: 200, fields: [Header(name: "ETag", value: "\"p1\"")]),
+        Answer(code: 204, fields: [])
+    ]);
+    let source = BrokenSource(size: 20000000, fail_after: 6000000);
+    let failure = test.throws(SourceBroke) {
+        await Local(server: server).bucket().upload(key: "big", source: source, part_size: 5242880);
+    };
+    test.is(failure, SourceBroke.midway(6029312));
+    test.is(
+        server.requests().map() -> seen {
+            seen.string();
+        },
+        [
+            "POST /photos/big?uploads=",
+            "PUT /photos/big?partNumber=1&uploadId=U-1",
+            "DELETE /photos/big?uploadId=U-1"
+        ]
+    );
+}
+
+async test "a refused part or completion aborts the upload too" {
+    let refusal = "<Error><Code>InternalError</Code><Message>try again</Message><RequestId>R9</RequestId></Error>";
+    let server = Scripted([
+        Answer(code: 200, fields: [], body: STARTED),
+        Answer(code: 500, fields: [], body: refusal),
+        Answer(code: 204, fields: []),
+        Answer(code: 200, fields: [], body: STARTED),
+        Answer(code: 200, fields: [Header(name: "ETag", value: "\"p1\"")]),
+        Answer(code: 200, fields: [], body: refusal),
+        Answer(code: 204, fields: [])
+    ]);
+    let bucket = Local(server: server).bucket();
+    let part_failure = test.throws(S3Error) {
+        await bucket.upload(
+            key: "big",
+            source: BrokenSource(size: 10, fail_after: 100),
+            part_size: 5242880
+        );
+    };
+    test.is(part_failure, S3Error.refused(500, "InternalError", "try again", "R9"));
+    let late = test.throws(S3Error) {
+        await bucket.upload(
+            key: "big",
+            source: BrokenSource(size: 10, fail_after: 100),
+            part_size: 5242880
+        );
+    };
+    test.is(late, S3Error.refused(200, "InternalError", "try again", "R9"));
+    test.is(server.requests()[2].string(), "DELETE /photos/big?uploadId=U-1");
+    test.is(server.requests()[6].string(), "DELETE /photos/big?uploadId=U-1");
+    test.is(server.requests().size(), 7);
+}
+
+async test "pending uploads are listed and can be aborted one by one" {
+    let listed = "<ListMultipartUploadsResult><Upload><Key>a</Key><UploadId>U-a</UploadId></Upload><Upload><Key>b</Key><UploadId>U-b</UploadId></Upload></ListMultipartUploadsResult>";
+    let server = Scripted(
+        [Answer(code: 200, fields: [], body: listed), Answer(code: 204, fields: [])]
+    );
+    let uploads = await Local(server: server).bucket().uploads(prefix: "");
+    test.is(
+        uploads.map() -> upload {
+            upload.key() + "=" + upload.id();
+        },
+        ["a=U-a", "b=U-b"]
+    );
+    await uploads[1].abort();
+    test.is(server.requests()[0].string(), "GET /photos?prefix=&uploads=");
+    test.is(server.requests()[1].string(), "DELETE /photos/b?uploadId=U-b");
+}
+
+async test "invalid requests are refused before anything is sent" {
+    let empty_list is @Answer = [];
+    let server = Scripted(empty_list);
+    let bucket = Local(server: server).bucket();
+    test.is(
+        test.throws(S3Error) {
+            await bucket.get("");
+        },
+        S3Error.invalid("empty key")
+    );
+    test.is(
+        test.throws(S3Error) {
+            await bucket.page(size: 0);
+        },
+        S3Error.invalid("page size is 1 to 1000")
+    );
+    test.is(
+        test.throws(S3Error) {
+            await bucket.upload(
+                key: "k",
+                source: BrokenSource(size: 1, fail_after: 2),
+                part_size: 1024
+            );
+        },
+        S3Error.invalid("part size is 5 MiB to 5 GiB")
+    );
+    test.is(server.requests().size(), 0);
+}
+
+test "credentials never print their secrets" {
+    let credentials = Credentials(
+        access_key: "AKIAIOSFODNN7EXAMPLE",
+        secret_key: "very-secret-key",
+        session_token: "token-xyz"
+    );
+    let shown = credentials.string();
+    test.is(shown, "Credentials(access key AKIA..., secret redacted, session token redacted)");
+    test.ok(!shown.contains("very-secret-key"));
+    test.ok(!shown.contains("token-xyz"));
+    test.ok(!shown.contains("IOSFODNN7EXAMPLE"));
+}
+
+test "credentials come from the AWS variables, and a missing one is named, not shown" {
+    let set = Environment(["AWS_ACCESS_KEY_ID": "id-12345678", "AWS_SECRET_ACCESS_KEY": "s3cr3t"]);
+    test.is(
+        EnvironmentCredentials(set).credentials().string(),
+        "Credentials(access key id-1..., secret redacted)"
+    );
+    let partial = Environment(["AWS_ACCESS_KEY_ID": "id-12345678"]);
+    test.is(
+        test.throws(MissingCredentials) {
+            EnvironmentCredentials(partial).credentials();
+        },
+        MissingCredentials.variable("AWS_SECRET_ACCESS_KEY")
+    );
+    test.is(
+        test.throws(MissingCredentials) {
+            Credentials(access_key: "id", secret_key: "");
+        },
+        MissingCredentials.empty("secret key")
+    );
+}
+
+test "payloads know their media type, their SHA-256 and their length" {
+    let text = TextPayload("abc");
+    test.is(text.media_type(), "text/plain; charset=utf-8");
+    test.is(text.digest(), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    test.is(text.opening().length(), 3);
+    let bytes = BytesPayload(bytes: [byte(97), byte(98), byte(99)]);
+    test.is(bytes.media_type(), "application/octet-stream");
+    test.is(bytes.digest(), text.digest());
+    let scratch = TemporaryDirectory(prefix: "okkama-s3-");
+    defer scratch.close();
+    let path = scratch.path().child("piece.bin");
+    let big = (0..300000).map() -> n {
+        byte(n % 7);
+    };
+    File(path: path, mode: FileMode.writing).binary().write(big);
+    let file = FilePayload(path: path, media_type: "application/x-test");
+    test.is(file.media_type(), "application/x-test");
+    test.is(file.digest(), Sha256(big).hex());
+    test.is(file.opening().length(), 300000);
+    test.ok(file.opening().replayable());
+}
+
+main() is int {
+    0;
+}

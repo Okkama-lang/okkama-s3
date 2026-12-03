@@ -1,0 +1,1278 @@
+module s3;
+
+import "signing" take Signer, Credentials, CanonicalRequest, QueryPair, SigningTime, AwsEncoded,
+    AwsPathEncoded, UNSIGNED_PAYLOAD, EMPTY_PAYLOAD;
+import "http/client" take HttpClient;
+import "http/exchange" take Exchanging, ClientResponse;
+import "http/message" take Request;
+import "http/method" take Method, MethodName;
+import "http/header" take Header, Headers;
+import "http/body" take BodyOpening, BodyReading, ByteBody, EmptyBody;
+import "http/date" take ParsedHttpDate;
+import "time/clock" take Timing, SystemClock, Instant;
+import "time/duration" take Duration;
+import "time/rfc3339" take Rfc3339;
+import "xml/parse" take ParsedXml;
+import "xml/node" take XmlElement;
+import "io/stream" take AsyncReading, Closing;
+import "io/buffer" take ByteBuffer;
+import "fs/file" take File, FileMode;
+import "fs/path" take Path;
+import "fs/entry" take FileEntry;
+import "digest/sha2" take Sha256;
+import "async/atomic" take Atomic;
+import "url/value" take ParsedUrl, UrlParts;
+import "encoding/utf" take Utf8Encoded, Utf8Decoded;
+import "strings/parse" take Number;
+
+// S3-compatible object storage in pure Okkama: objects streamed in and out
+// with bounded memory, HEAD and DELETE, ListObjectsV2 with pagination,
+// multipart uploads that abort themselves on failure, and expiring
+// presigned URLs, all signed with AWS Signature Version 4 (s3/signing).
+//
+//     let storage = ObjectStorage(
+//         endpoint: "https://s3.example.test",
+//         region: "us-east-1",
+//         credentials: EnvironmentCredentials().credentials()
+//     );
+//     let photos = storage.bucket("photos");
+//     await photos.put(key: "cat.jpg", payload: FilePayload(path: Path("cat.jpg"), media_type: "image/jpeg"));
+//     let download = await photos.get("cat.jpg");
+//     await download.saved(Path("copy.jpg"));
+//
+// Requests go out through an http/exchange Exchanging, HttpClient() unless
+// another is given; a server on loopback needs
+// HttpClient(endpoints: LoopbackEndpoints()). Bodies are read and written in
+// pieces: a download, an upload of a file and a multipart upload hold at most
+// one piece (or one part) in memory, never the whole object.
+
+// The piece a stream is read in: 256 KiB.
+const PIECE = 262144;
+
+// The default part size of a multipart upload: 8 MiB (S3 takes 5 MiB to
+// 5 GiB; every part but the last must be at least 5 MiB).
+const PART_SIZE = 8388608;
+
+// The most an error body is read: 64 KiB.
+hidden const ERROR_BODY_LIMIT = 65536;
+
+// What went wrong talking to the storage. No case carries credentials, a
+// signature or a presigned URL.
+enum S3Error is Error = (
+    // The server refused the request: the HTTP status, the S3 error code
+    // (NoSuchKey, AccessDenied, SignatureDoesNotMatch...; "" when the answer
+    // had no body), its message and the request id.
+    refused(status is int, code is string, message is string, request_id is string),
+    // The server answered with something this package cannot read.
+    malformed(reason is string),
+    // The request itself is not valid: an empty key, a bad bucket name, a
+    // part number outside 1..10000.
+    invalid(reason is string)
+);
+
+// How a bucket appears in a URL.
+enum UrlStyle = (
+    // https://endpoint/bucket/key: MinIO and most S3-compatible servers.
+    path,
+    // https://bucket.endpoint/key: AWS S3's preferred form.
+    virtual_host
+);
+
+// Object storage at an endpoint: the start of every request.
+object ObjectStorage {
+    has endpoint is UrlParts;
+    has signer is Signer;
+    has http is Exchanging;
+    has clock is Timing;
+    has style is UrlStyle;
+
+    // Storage at endpoint (scheme, host and port, such as
+    // "http://127.0.0.1:9000"), signing for region with credentials, through
+    // http, at clock's time, naming buckets in style.
+    ObjectStorage(
+        endpoint is string,
+        credentials is Credentials,
+        region is string = "us-east-1",
+        http is Exchanging = HttpClient(),
+        clock is Timing = SystemClock(),
+        style is UrlStyle = UrlStyle.path
+    ) {
+        let parts = ParsedUrl(endpoint).parts();
+        confirm parts::Parts::scheme == "http" || parts::Parts::scheme == "https"
+            else throw S3Error.invalid("endpoint must be an http or https URL");
+        confirm parts::Parts::query == Maybe<string>.none
+            else throw S3Error.invalid("endpoint must not have a query");
+        confirm region != "" else throw S3Error.invalid("empty region");
+        self.endpoint = parts;
+        signer = Signer(credentials: credentials, region: region, service: "s3");
+        self.http = http;
+        self.clock = clock;
+        self.style = style;
+    }
+
+    // The bucket called name.
+    bucket(name is string) is Bucket {
+        Bucket(storage: self, name: name);
+    }
+
+    // Sends a signed request: method on key of bucket ("" for the bucket
+    // itself), with query, extra headers (signed too) and body whose SHA-256
+    // is payload.
+    async exchange(
+        method is Method,
+        bucket is string,
+        key is string,
+        query is @QueryPair,
+        headers is @Header,
+        payload is string,
+        body is BodyOpening
+    ) is ClientResponse {
+        let time = SigningTime(clock.instant());
+        let place = self.location(bucket, key);
+        let stamped = [
+            Header(name: "Host", value: place.authority()),
+            Header(name: "X-Amz-Date", value: time.stamp()),
+            Header(name: "X-Amz-Content-Sha256", value: payload)
+        ];
+        let tokened = match signer.token() {
+            case Maybe.some(token): stamped + [Header(name: "X-Amz-Security-Token", value: token)];
+            case Maybe.none: stamped;
+        };
+        let signed = tokened + headers;
+        let request = CanonicalRequest(
+            method: MethodName(method).string(),
+            path: place.path(),
+            query: query,
+            headers: signed,
+            payload: payload
+        );
+        let fields = (signed + [
+            Header(name: "Authorization", value: signer.authorization(request, time)),
+            Header(name: "Accept-Encoding", value: "identity")
+        ]).reduce(Headers()) -> all, field {
+            all.addition(field);
+        };
+        let url = if query.size() == 0 {
+            place.url();
+        }
+        else {
+            place.url() + "?" + request.query_string();
+        };
+        await http.response(Request(url: url, method: method, headers: fields, body: body));
+    }
+
+    // A presigned URL for method on key of bucket, good for expires (one
+    // second to seven days) from now.
+    presigned(method is Method, bucket is string, key is string, expires is Duration) is string {
+        let seconds = int(expires.nanoseconds() / 1000000000);
+        let time = SigningTime(clock.instant());
+        let place = self.location(bucket, key);
+        let empty is @QueryPair = [];
+        let request = CanonicalRequest(
+            method: MethodName(method).string(),
+            path: place.path(),
+            query: empty,
+            headers: [Header(name: "Host", value: place.authority())],
+            payload: UNSIGNED_PAYLOAD
+        );
+        place.url() + "?" + signer.presigned_query(request, time, seconds);
+    }
+
+    // Where key of bucket is.
+    hidden location(bucket is string, key is string) is Location {
+        let scheme = endpoint::Parts::scheme;
+        let raw = endpoint::Parts::path;
+        let base = if raw.ends_with("/") {
+            raw.slice(0, raw.length() - 1);
+        }
+        else {
+            raw;
+        };
+        let encoded_key = AwsPathEncoded(key).string();
+        match style {
+            case UrlStyle.path {
+                let path = if key == "" {
+                    base + "/" + AwsEncoded(bucket).string();
+                }
+                else {
+                    base + "/" + AwsEncoded(bucket).string() + "/" + encoded_key;
+                };
+                Location(scheme: scheme, authority: endpoint.authority(), path: path);
+            }
+            case UrlStyle.virtual_host {
+                Location(
+                    scheme: scheme,
+                    authority: bucket + "." + endpoint.authority(),
+                    path: base + "/" + encoded_key
+                );
+            }
+        }
+    }
+}
+
+// The scheme, authority and canonical path of a request.
+hidden object Location {
+    has scheme is string;
+    has authority is string;
+    has path is string;
+
+    Location(:scheme, :authority, :path);
+
+    authority() is string {
+        authority;
+    }
+
+    path() is string {
+        path;
+    }
+
+    url() is string {
+        scheme + "://" + authority + path;
+    }
+}
+
+// A bucket of a storage: objects in and out, listing, multipart uploads,
+// presigned URLs, and the bucket itself made and removed.
+object Bucket {
+    has storage is ObjectStorage;
+    has name is string;
+
+    // The bucket called name in storage; nothing is sent yet.
+    Bucket(storage is ObjectStorage, name is string) {
+        confirm name.length() >= 3 && name.length() <= 63
+            else throw S3Error.invalid("bucket names have 3 to 63 characters");
+        confirm !name.contains("/") else throw S3Error.invalid("bucket names have no slash");
+        self.storage = storage;
+        self.name = name;
+    }
+
+    // The bucket's name.
+    string() is string {
+        name;
+    }
+
+    // Makes the bucket (CreateBucket).
+    async create() is void {
+        let empty is @Header = [];
+        let nothing is @QueryPair = [];
+        await S3Answer(
+            page: await storage.exchange(
+                Method.put,
+                name,
+                "",
+                nothing,
+                empty,
+                EMPTY_PAYLOAD,
+                EmptyBody()
+            )
+        ).checked();
+    }
+
+    // Removes the bucket, which must be empty (DeleteBucket).
+    async remove() is void {
+        let empty is @Header = [];
+        let nothing is @QueryPair = [];
+        await S3Answer(
+            page: await storage.exchange(
+                Method.delete,
+                name,
+                "",
+                nothing,
+                empty,
+                EMPTY_PAYLOAD,
+                EmptyBody()
+            )
+        ).checked();
+    }
+
+    // Whether the bucket exists and may be reached (HeadBucket).
+    async exists() is bool {
+        let empty is @Header = [];
+        let nothing is @QueryPair = [];
+        let page = await storage.exchange(
+            Method.head,
+            name,
+            "",
+            nothing,
+            empty,
+            EMPTY_PAYLOAD,
+            EmptyBody()
+        );
+        if page::Head::code == 404 {
+            return false;
+        }
+        await S3Answer(page: page).checked();
+        true;
+    }
+
+    // Stores payload as key in one PUT (PutObject; S3 takes up to 5 GiB this
+    // way) with metadata as x-amz-meta-* fields; the ETag, without quotes.
+    // The body is streamed: a FilePayload is read in pieces.
+    async put(key is string, payload is Payload, metadata is %string:string = [:]) is string {
+        let fields = [Header(name: "Content-Type", value: payload.media_type())] + MetadataFields(
+            metadata
+        ).headers();
+        let nothing is @QueryPair = [];
+        let page = await storage.exchange(
+            Method.put,
+            name,
+            ObjectKey(key).string(),
+            nothing,
+            fields,
+            payload.digest(),
+            payload.opening()
+        );
+        await S3Answer(page: page).checked();
+        ETag(page::Head::headers.maybe("ETag").text() else "").string();
+    }
+
+    // The object at key, its body still to be read: read it in pieces with
+    // bytes(), whole with content() or text(), or into a file with saved().
+    // A missing key is S3Error.refused(404, "NoSuchKey", …).
+    async get(key is string) is ObjectDownload {
+        let empty is @Header = [];
+        let nothing is @QueryPair = [];
+        let page = await storage.exchange(
+            Method.get,
+            name,
+            ObjectKey(key).string(),
+            nothing,
+            empty,
+            EMPTY_PAYLOAD,
+            EmptyBody()
+        );
+        await S3Answer(page: page).checked();
+        ObjectDownload(
+            info: ObjectInfo(key: key, headers: page::Head::headers),
+            reading: page.reading()
+        );
+    }
+
+    // What is known about key without its body (HeadObject); none when there
+    // is no such object.
+    async head(key is string) is Maybe<ObjectInfo> {
+        let empty is @Header = [];
+        let nothing is @QueryPair = [];
+        let page = await storage.exchange(
+            Method.head,
+            name,
+            ObjectKey(key).string(),
+            nothing,
+            empty,
+            EMPTY_PAYLOAD,
+            EmptyBody()
+        );
+        if page::Head::code == 404 {
+            return Maybe<ObjectInfo>.none;
+        }
+        await S3Answer(page: page).checked();
+        Maybe.some(ObjectInfo(key: key, headers: page::Head::headers));
+    }
+
+    // Deletes key (DeleteObject); deleting a key that is not there is not an
+    // error, as in S3.
+    async delete(key is string) is void {
+        let empty is @Header = [];
+        let nothing is @QueryPair = [];
+        await S3Answer(
+            page: await storage.exchange(
+                Method.delete,
+                name,
+                ObjectKey(key).string(),
+                nothing,
+                empty,
+                EMPTY_PAYLOAD,
+                EmptyBody()
+            )
+        ).checked();
+    }
+
+    // One page of ListObjectsV2: at most size keys under prefix (1 to 1000),
+    // after the page whose continuation is token ("" for the first page).
+    // With a delimiter, keys that go on past it are grouped into prefixes.
+    async page(
+        prefix is string = "",
+        token is string = "",
+        size is int = 1000,
+        delimiter is string = ""
+    ) is ObjectPage {
+        confirm size >= 1 && size <= 1000 else throw S3Error.invalid("page size is 1 to 1000");
+        let base = [
+            QueryPair(name: "list-type", value: "2"),
+            QueryPair(name: "max-keys", value: size.string()),
+            QueryPair(name: "prefix", value: prefix)
+        ];
+        let tokened = if token == "" {
+            base;
+        }
+        else {
+            base + [QueryPair(name: "continuation-token", value: token)];
+        };
+        let query = if delimiter == "" {
+            tokened;
+        }
+        else {
+            tokened + [QueryPair(name: "delimiter", value: delimiter)];
+        };
+        let empty is @Header = [];
+        let page = await storage.exchange(
+            Method.get,
+            name,
+            "",
+            query,
+            empty,
+            EMPTY_PAYLOAD,
+            EmptyBody()
+        );
+        ObjectPage(root: await S3Answer(page: page).document());
+    }
+
+    // Every object under prefix, page after page, for `for await`:
+    //
+    //     for await bucket.objects(prefix: "logs/") -> entry { … }
+    //
+    // Each page holds at most page_size keys; the next one is asked for only
+    // when the walk reaches it.
+    objects(prefix is string = "", page_size is int = 1000) is ObjectListing {
+        ObjectListing(bucket: self, prefix: prefix, page_size: page_size);
+    }
+
+    // Starts a multipart upload of key (CreateMultipartUpload). Send its
+    // parts with part(), then complete() or abort() it; upload() does all of
+    // that from a stream.
+    async multipart(
+        key is string,
+        media_type is string = "application/octet-stream"
+    ) is MultipartUpload {
+        let fields = [Header(name: "Content-Type", value: media_type)];
+        let page = await storage.exchange(
+            Method.post,
+            name,
+            ObjectKey(key).string(),
+            [QueryPair(name: "uploads", value: "")],
+            fields,
+            EMPTY_PAYLOAD,
+            EmptyBody()
+        );
+        let root = await S3Answer(page: page).document();
+        MultipartUpload(bucket: self, key: key, id: XmlField(root: root, name: "UploadId").text());
+    }
+
+    // Uploads everything source gives as key, in parts of part_size bytes,
+    // one part in memory at a time; the ETag of the whole object. Any failure
+    // (of the source, of a part or of the completion) aborts the upload, so
+    // the server keeps no parts of it, and is then thrown again.
+    async upload(
+        key is string,
+        source is AsyncReading,
+        part_size is int = PART_SIZE,
+        media_type is string = "application/octet-stream"
+    ) is string {
+        confirm part_size >= 5242880 && part_size <= 5368709120
+            else throw S3Error.invalid("part size is 5 MiB to 5 GiB");
+        let upload = await self.multipart(key: key, media_type: media_type);
+        try {
+            await upload.sent(source, part_size);
+        }
+        catch failure is Error {
+            await upload.abandoned();
+            throw failure;
+        };
+    }
+
+    // The multipart uploads of the bucket still in progress under prefix
+    // (ListMultipartUploads; the first 1000).
+    async uploads(prefix is string = "") is @MultipartUpload {
+        let empty is @Header = [];
+        let query = [
+            QueryPair(name: "uploads", value: ""),
+            QueryPair(name: "prefix", value: prefix)
+        ];
+        let page = await storage.exchange(
+            Method.get,
+            name,
+            "",
+            query,
+            empty,
+            EMPTY_PAYLOAD,
+            EmptyBody()
+        );
+        let root = await S3Answer(page: page).document();
+        root.children("Upload").map() -> upload {
+            MultipartUpload(
+                bucket: self,
+                key: XmlField(root: upload, name: "Key").text(),
+                id: XmlField(root: upload, name: "UploadId").text()
+            );
+        };
+    }
+
+    // A URL anyone may GET key with, without credentials, until expires has
+    // passed (one second to seven days).
+    presigned_get(key is string, expires is Duration) is string {
+        storage.presigned(Method.get, name, ObjectKey(key).string(), expires);
+    }
+
+    // A URL anyone may PUT a body to as key, until expires has passed.
+    presigned_put(key is string, expires is Duration) is string {
+        storage.presigned(Method.put, name, ObjectKey(key).string(), expires);
+    }
+
+    // Sends a signed request to the object key of this bucket.
+    async exchange(
+        method is Method,
+        key is string,
+        query is @QueryPair,
+        headers is @Header,
+        payload is string,
+        body is BodyOpening
+    ) is ClientResponse {
+        await storage.exchange(method, name, key, query, headers, payload, body);
+    }
+}
+
+// A key checked before it is sent: not empty, at most 1024 bytes.
+hidden object ObjectKey {
+    has origin is string;
+
+    ObjectKey(origin is string) {
+        confirm origin != "" else throw S3Error.invalid("empty key");
+        confirm Utf8Encoded(origin).bytes().size() <= 1024
+            else throw S3Error.invalid("key longer than 1024 bytes");
+        self.origin = origin;
+    }
+
+    string() is string {
+        origin;
+    }
+}
+
+// User metadata as x-amz-meta-* fields.
+hidden object MetadataFields {
+    has origin is %string:string;
+
+    MetadataFields(origin is %string:string) {
+        self.origin = origin;
+    }
+
+    headers() is @Header {
+        origin.map() -> name, value {
+            Header(name: "x-amz-meta-" + name.lower(), value: value);
+        };
+    }
+}
+
+// An ETag without its quotes.
+hidden object ETag {
+    has origin is string;
+
+    ETag(origin is string) {
+        self.origin = origin;
+    }
+
+    string() is string {
+        origin.replace("\"", "");
+    }
+}
+
+// An answer from the storage, checked: a status outside 2xx becomes
+// S3Error.refused with the code and message of its XML error body.
+hidden object S3Answer {
+    has page is ClientResponse;
+
+    S3Answer(:page);
+
+    async checked() is ClientResponse {
+        let code = page::Head::code;
+        if code >= 200 && code <= 299 {
+            return page;
+        }
+        let text = await self.error_text();
+        let request_id = page::Head::headers.maybe("x-amz-request-id").text() else "";
+        if text == "" {
+            throw S3Error.refused(code, "", "", request_id);
+        }
+        let root = try {
+            ParsedXml(text).document().root();
+        }
+        catch failure is Error {
+            throw S3Error.refused(code, "", "", request_id);
+        };
+        throw S3Error.refused(
+            code,
+            XmlField(root: root, name: "Code").text(),
+            XmlField(root: root, name: "Message").text(),
+            XmlField(root: root, name: "RequestId").or(request_id)
+        );
+    }
+
+    // The XML document of a successful answer; an <Error> document (which
+    // S3 may send with 200, as for CompleteMultipartUpload) is refused.
+    async document() is XmlElement {
+        let answer = await self.checked();
+        let root = try {
+            ParsedXml(await answer.text()).document().root();
+        }
+        catch failure is Error {
+            throw S3Error.malformed("the answer is not XML");
+        };
+        if root.name().local_name() == "Error" {
+            throw S3Error.refused(
+                answer::Head::code,
+                XmlField(root: root, name: "Code").text(),
+                XmlField(root: root, name: "Message").text(),
+                XmlField(root: root, name: "RequestId").text()
+            );
+        }
+        root;
+    }
+
+    // The first 64 KiB of the body, as text.
+    hidden async error_text() is string {
+        let reading = page.reading();
+        defer reading.close();
+        let buffer = ByteBuffer();
+        defer buffer.closing().close();
+        loop {
+            let held = buffer.content().size();
+            last if held >= ERROR_BODY_LIMIT;
+            let piece = await reading.bytes(ERROR_BODY_LIMIT - held);
+            last if piece.size() == 0;
+            buffer.writing().write(piece);
+        }
+        try {
+            Utf8Decoded(buffer.content().bytes()).string();
+        }
+        catch failure is Error {
+            "";
+        };
+    }
+}
+
+// The text of a child element, "" when there is none.
+hidden object XmlField {
+    has root is XmlElement;
+    has name is string;
+
+    XmlField(:root, :name);
+
+    text() is string {
+        self.or("");
+    }
+
+    or(fallback is string) is string {
+        let found = root.children(name);
+        if found.size() == 0 {
+            fallback;
+        }
+        else {
+            found[0].text();
+        }
+    }
+}
+
+// What is known about an object from its head: size, ETag, media type, last
+// modification and user metadata.
+object ObjectInfo {
+    has key is string;
+    has headers is Headers;
+
+    // The object key, described by the head fields of its answer.
+    ObjectInfo(key is string, headers is Headers) {
+        self.key = key;
+        self.headers = headers;
+    }
+
+    // The object's key.
+    key() is string {
+        key;
+    }
+
+    // The size in bytes.
+    size() is int {
+        headers.maybe("Content-Length").int() else 0;
+    }
+
+    // The ETag, without quotes.
+    etag() is string {
+        ETag(headers.maybe("ETag").text() else "").string();
+    }
+
+    // The Content-Type it was stored with.
+    media_type() is string {
+        headers.maybe("Content-Type").text() else "application/octet-stream";
+    }
+
+    // When it was last modified.
+    modified() is Instant {
+        ParsedHttpDate(headers.text("Last-Modified")).instant();
+    }
+
+    // The user metadata (x-amz-meta-*), names lower case without the prefix.
+    metadata() is %string:string {
+        let empty is %string:string = [:];
+        let entries = headers.entries();
+        (0..entries.size()).reduce(empty) -> found, index {
+            let entry = entries.item(index);
+            let name = entry.name().lowercase();
+            if name.starts_with("x-amz-meta-") {
+                found + [name.slice("x-amz-meta-".length(), name.length()): entry.value()];
+            }
+            else {
+                found;
+            }
+        };
+    }
+}
+
+// An object coming in: what is known about it, and its body, read once, in
+// pieces of at most the limit asked for. Close it (or let its scope end) to
+// drop what is not read.
+object ObjectDownload does AsyncReading, Closing {
+    has info is ObjectInfo;
+    has reading is BodyReading;
+
+    // The object info and its body reading.
+    ObjectDownload(:info, :reading);
+
+    // What is known about the object.
+    info() is ObjectInfo {
+        info;
+    }
+
+    // At most limit more bytes of the body; [] at its end.
+    async bytes(limit is int) is @byte {
+        await reading.bytes(limit);
+    }
+
+    // The rest of the body, whole: for objects that fit in memory.
+    async content() is @byte {
+        let buffer = ByteBuffer();
+        defer buffer.closing().close();
+        loop {
+            let piece = await reading.bytes(PIECE);
+            last if piece.size() == 0;
+            buffer.writing().write(piece);
+        }
+        buffer.content().bytes();
+    }
+
+    // The rest of the body as UTF-8 text.
+    async text() is string {
+        Utf8Decoded(await self.content()).string();
+    }
+
+    // Writes the rest of the body to the file at path, piece by piece, and
+    // gives the number of bytes written.
+    async saved(path is Path) is int {
+        let file = File(path: path, mode: FileMode.writing);
+        defer file.close();
+        let output = file.binary();
+        let written = Atomic(0);
+        loop {
+            let piece = await reading.bytes(PIECE);
+            last if piece.size() == 0;
+            output.write(piece);
+            written.replace(written.value() + piece.size());
+        }
+        output.flush();
+        written.value();
+    }
+
+    // Whether it was closed.
+    closed() is bool {
+        reading.closed();
+    }
+
+    // Drops what is left of the body.
+    close() is void {
+        reading.close();
+    }
+
+    destroy {
+        reading.close();
+    }
+}
+
+// What put() sends: a body, its size, media type and SHA-256.
+role Payload {
+    // The media type it is stored with.
+    media_type() is string;
+
+    // The SHA-256 of the body, lowercase hex.
+    digest() is string;
+
+    // The body.
+    opening() is BodyOpening;
+}
+
+// Bytes in memory as a payload.
+object BytesPayload does Payload {
+    has bytes is @byte;
+    has media_type is string;
+
+    // bytes, stored as media_type.
+    BytesPayload(bytes is @byte, media_type is string = "application/octet-stream") {
+        self.bytes = bytes;
+        self.media_type = media_type;
+    }
+
+    // The media type.
+    media_type() is string {
+        media_type;
+    }
+
+    // The SHA-256 of the bytes.
+    digest() is string {
+        Sha256(bytes).hex();
+    }
+
+    // The bytes as a body.
+    opening() is BodyOpening {
+        ByteBody(bytes);
+    }
+}
+
+// Text as a UTF-8 payload.
+object TextPayload does Payload {
+    has text is string;
+    has media_type is string;
+
+    // text, stored as media_type.
+    TextPayload(text is string, media_type is string = "text/plain; charset=utf-8") {
+        self.text = text;
+        self.media_type = media_type;
+    }
+
+    // The media type.
+    media_type() is string {
+        media_type;
+    }
+
+    // The SHA-256 of the text's UTF-8.
+    digest() is string {
+        Sha256(text).hex();
+    }
+
+    // The text as a body.
+    opening() is BodyOpening {
+        ByteBody(Utf8Encoded(text).bytes());
+    }
+}
+
+// A file as a payload, streamed: digest() reads it once to hash it and the
+// request reads it again as it is sent, PIECE bytes at a time. The file must
+// not change in between.
+object FilePayload does Payload {
+    has path is Path;
+    has media_type is string;
+
+    // The file at path, stored as media_type.
+    FilePayload(path is Path, media_type is string = "application/octet-stream") {
+        self.path = path;
+        self.media_type = media_type;
+    }
+
+    // The media type.
+    media_type() is string {
+        media_type;
+    }
+
+    // The SHA-256 of the file, read in pieces.
+    digest() is string {
+        let file = File(path: path);
+        defer file.close();
+        let input = file.binary();
+        let digest = Sha256();
+        loop {
+            let piece = input.bytes(PIECE);
+            last if piece.size() == 0;
+            digest = digest.state(piece);
+        }
+        digest.hex();
+    }
+
+    // The file as a body of known length.
+    opening() is BodyOpening {
+        FileOpening(path: path, length: FileEntry(path).stat()::Shape::size);
+    }
+}
+
+// A file as a request body.
+hidden object FileOpening does BodyOpening {
+    has path is Path;
+    has length is int;
+
+    FileOpening(:path, :length);
+
+    length() is int {
+        length;
+    }
+
+    replayable() is bool {
+        true;
+    }
+
+    contained() is Maybe<@byte> {
+        Maybe<@byte>.none;
+    }
+
+    reading() is BodyReading {
+        FileBodyReading(file: File(path: path));
+    }
+}
+
+// One pass over a file as a body.
+hidden object FileBodyReading does BodyReading {
+    has file is File;
+
+    FileBodyReading(:file);
+
+    async bytes(limit is int) is @byte {
+        file.binary().bytes(limit);
+    }
+
+    trailers() is Headers {
+        Headers();
+    }
+
+    closed() is bool {
+        file.closed();
+    }
+
+    close() is void {
+        file.close();
+    }
+}
+
+// A file read as a stream, for upload(): PIECE bytes at a time.
+object FileSource does AsyncReading, Closing {
+    has file is File;
+
+    // The file at path, opened on the first read.
+    FileSource(path is Path) {
+        file = File(path: path);
+    }
+
+    // At most limit more bytes; [] at the end.
+    async bytes(limit is int) is @byte {
+        file.binary().bytes(limit);
+    }
+
+    // Whether it was closed.
+    closed() is bool {
+        file.closed();
+    }
+
+    // Closes the file.
+    close() is void {
+        file.close();
+    }
+}
+
+// An object as a listing shows it.
+object ObjectEntry {
+    has key is string;
+    has size is int;
+    has etag is string;
+    has modified is string;
+
+    // An entry of a ListObjectsV2 page.
+    ObjectEntry(:key, :size, :etag, :modified);
+
+    // The object's key.
+    key() is string {
+        key;
+    }
+
+    // Its size in bytes.
+    size() is int {
+        size;
+    }
+
+    // Its ETag, without quotes.
+    etag() is string {
+        etag;
+    }
+
+    // When it was last modified.
+    modified() is Instant {
+        Rfc3339(modified).instant();
+    }
+
+    // "key (size bytes)".
+    string() is string {
+        key + " (" + size.string() + " bytes)";
+    }
+}
+
+// One page of ListObjectsV2.
+object ObjectPage {
+    has root is XmlElement;
+
+    // The page's XML document.
+    ObjectPage(:root);
+
+    // The objects of the page, in key order.
+    entries() is @ObjectEntry {
+        root.children("Contents").map() -> item {
+            ObjectEntry(
+                key: XmlField(root: item, name: "Key").text(),
+                size: Number(XmlField(root: item, name: "Size").or("0")).int(),
+                etag: ETag(XmlField(root: item, name: "ETag").text()).string(),
+                modified: XmlField(root: item, name: "LastModified").text()
+            );
+        };
+    }
+
+    // The common prefixes, when the page was asked with a delimiter.
+    prefixes() is @string {
+        root.children("CommonPrefixes").map() -> item {
+            XmlField(root: item, name: "Prefix").text();
+        };
+    }
+
+    // The token of the next page; none on the last page.
+    continuation() is Maybe<string> {
+        if XmlField(root: root, name: "IsTruncated").text() == "true" {
+            Maybe.some(XmlField(root: root, name: "NextContinuationToken").text());
+        }
+        else {
+            Maybe<string>.none;
+        }
+    }
+}
+
+// Where a listing is: the entries of the page in hand and the token of the
+// next one.
+hidden object ListingState {
+    has entries is @ObjectEntry;
+    has token is Maybe<string>;
+    has started is bool;
+
+    ListingState(:entries, :token, :started);
+
+    entries() is @ObjectEntry {
+        entries;
+    }
+
+    token() is Maybe<string> {
+        token;
+    }
+
+    started() is bool {
+        started;
+    }
+}
+
+// Every object under a prefix, one page at a time, walked with `for await`.
+object ObjectListing {
+    has bucket is Bucket;
+    has prefix is string;
+    has page_size is int;
+    has state is Atomic<ListingState>;
+
+    // The objects of bucket under prefix, page_size per page.
+    ObjectListing(bucket is Bucket, prefix is string, page_size is int) {
+        confirm page_size >= 1 && page_size <= 1000
+            else throw S3Error.invalid("page size is 1 to 1000");
+        self.bucket = bucket;
+        self.prefix = prefix;
+        self.page_size = page_size;
+        let nothing is @ObjectEntry = [];
+        state = Atomic(ListingState(entries: nothing, token: Maybe<string>.none, started: false));
+    }
+
+    // The next object; none after the last.
+    async next() is Maybe<ObjectEntry> {
+        loop {
+            let now = state.value();
+            if now.entries().size() > 0 {
+                state.replace(
+                    ListingState(entries: now.entries().drop(1), token: now.token(), started: true)
+                );
+                return Maybe.some(now.entries()[0]);
+            }
+            if now.started() && now.token() == Maybe<string>.none {
+                return Maybe<ObjectEntry>.none;
+            }
+            let page = await bucket.page(
+                prefix: prefix,
+                token: now.token() else "",
+                size: page_size
+            );
+            state.replace(
+                ListingState(entries: page.entries(), token: page.continuation(), started: true)
+            );
+        }
+    }
+}
+
+// A part sent: its number and ETag.
+object UploadedPart {
+    has number is int;
+    has etag is string;
+
+    // Part number with etag.
+    UploadedPart(:number, :etag);
+
+    // The part as CompleteMultipartUpload lists it.
+    xml() is string {
+        "<Part><PartNumber>" + number.string() + "</PartNumber><ETag>&quot;" + XmlEscaped(
+            text: etag
+        ).string() +
+            "&quot;</ETag></Part>";
+    }
+}
+
+// Text escaped for XML character data.
+hidden object XmlEscaped {
+    has text is string;
+
+    XmlEscaped(:text);
+
+    string() is string {
+        text.replace("&", "&amp;")
+            .replace("<", "&lt;")
+            .replace(">", "&gt;")
+            .replace("\"", "&quot;");
+    }
+}
+
+// The parts sent so far.
+hidden object PartList {
+    has parts is @UploadedPart;
+
+    PartList(:parts);
+
+    added(part is UploadedPart) is ^PartList {
+        ^parts = parts + [part];
+    }
+
+    parts() is @UploadedPart {
+        parts;
+    }
+}
+
+// A multipart upload in progress: parts go up one by one, then it is
+// completed into one object or aborted, which drops its parts.
+object MultipartUpload {
+    has bucket is Bucket;
+    has key is string;
+    has id is string;
+
+    // The upload id of key in bucket.
+    MultipartUpload(:bucket, :key, :id);
+
+    // The key the upload makes.
+    key() is string {
+        key;
+    }
+
+    // The upload id.
+    id() is string {
+        id;
+    }
+
+    // Sends part number (1 to 10000) holding bytes (UploadPart).
+    async part(number is int, bytes is @byte) is UploadedPart {
+        confirm number >= 1 && number <= 10000
+            else throw S3Error.invalid("part numbers are 1 to 10000");
+        let empty is @Header = [];
+        let page = await bucket.exchange(
+            Method.put,
+            key,
+            [
+                QueryPair(name: "partNumber", value: number.string()),
+                QueryPair(name: "uploadId", value: id)
+            ],
+            empty,
+            Sha256(bytes).hex(),
+            ByteBody(bytes)
+        );
+        await S3Answer(page: page).checked();
+        UploadedPart(
+            number: number,
+            etag: ETag(page::Head::headers.maybe("ETag").text() else "").string()
+        );
+    }
+
+    // Joins parts, in part-number order, into the object
+    // (CompleteMultipartUpload); its ETag.
+    async complete(parts is @UploadedPart) is string {
+        confirm parts.size() > 0 else throw S3Error.invalid("a multipart upload needs a part");
+        let body = "<CompleteMultipartUpload>" + parts.map() -> part {
+            part.xml();
+        }.join("") + "</CompleteMultipartUpload>";
+        let bytes = Utf8Encoded(body).bytes();
+        let page = await bucket.exchange(
+            Method.post,
+            key,
+            [QueryPair(name: "uploadId", value: id)],
+            [Header(name: "Content-Type", value: "application/xml")],
+            Sha256(bytes).hex(),
+            ByteBody(bytes)
+        );
+        let root = await S3Answer(page: page).document();
+        ETag(XmlField(root: root, name: "ETag").text()).string();
+    }
+
+    // Drops the upload and every part sent (AbortMultipartUpload).
+    async abort() is void {
+        let empty is @Header = [];
+        let page = await bucket.exchange(
+            Method.delete,
+            key,
+            [QueryPair(name: "uploadId", value: id)],
+            empty,
+            EMPTY_PAYLOAD,
+            EmptyBody()
+        );
+        await S3Answer(page: page).checked();
+    }
+
+    // Sends source in parts of part_size and completes; its ETag.
+    async sent(source is AsyncReading, part_size is int) is string {
+        let nothing is @UploadedPart = [];
+        let sent = PartList(parts: nothing);
+        loop {
+            let bytes = await PartReading(source: source, size: part_size).bytes();
+            last if bytes.size() == 0 && sent.parts().size() > 0;
+            sent = sent.added(await self.part(sent.parts().size() + 1, bytes));
+            last if bytes.size() < part_size;
+        }
+        await self.complete(sent.parts());
+    }
+
+    // Aborts after a failure; a failing abort is dropped, the failure that
+    // led to it is what the caller sees.
+    async abandoned() is void {
+        try {
+            await self.abort();
+        }
+        catch ignored is Error {
+            0;
+        };
+    }
+}
+
+// One part read from a stream: size bytes, fewer at its end.
+hidden object PartReading {
+    has source is AsyncReading;
+    has size is int;
+
+    PartReading(:source, :size);
+
+    async bytes() is @byte {
+        let buffer = ByteBuffer();
+        defer buffer.closing().close();
+        loop {
+            let held = buffer.content().size();
+            last if held >= size;
+            let piece = await source.bytes(if size - held < PIECE: size - held else: PIECE);
+            last if piece.size() == 0;
+            buffer.writing().write(piece);
+        }
+        buffer.content().bytes();
+    }
+}
