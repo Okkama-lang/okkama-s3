@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main, "work/**"]
+  workflow_dispatch:
+
+# Read-only token; no job needs more.
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  OKKAMA_VERSION: "0.7.2"
+
+# The package is pure Okkama: there is no native code and so no native job.
+jobs:
+  check:
+    name: fmt, check, lint, unit tests (SigV4 vectors), README, clean Blade project (sync/build)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Okkama ${{ env.OKKAMA_VERSION }} (sha256 checked against the release and the pin)
+        run: |
+          scripts/install-okkama.sh "$OKKAMA_VERSION" linux-x86_64 "$RUNNER_TEMP/okkama"
+          echo "$RUNNER_TEMP/okkama/bin" >> "$GITHUB_PATH"
+      - name: Checks, unit tests and the quickstart's clean Blade project
+        run: scripts/check.sh
+
+  live:
+    # MinIO publishes no container image any more, so it cannot be a
+    # `services:` container: scripts/s3-server.sh runs its official release
+    # binary (sha256 pinned) in a pinned debian:12-slim container instead, and
+    # the Versity gateway from its image pinned by digest.
+    name: Live tests against ${{ matrix.server }}, quickstart through blade run
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        server: [minio, versitygw]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Okkama ${{ env.OKKAMA_VERSION }} (sha256 checked against the release and the pin)
+        run: |
+          scripts/install-okkama.sh "$OKKAMA_VERSION" linux-x86_64 "$RUNNER_TEMP/okkama"
+          echo "$RUNNER_TEMP/okkama/bin" >> "$GITHUB_PATH"
+      - name: Live tests and the quickstart in a clean Blade project (sync, build, run)
+        run: scripts/live-test.sh "${{ matrix.server }}"

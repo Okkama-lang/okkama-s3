@@ -1,0 +1,4 @@
+get: Hello from Okkama
+listed: quickstart/hello.txt (17 bytes)
+presigned GET: 200 Hello from Okkama
+deleted: true

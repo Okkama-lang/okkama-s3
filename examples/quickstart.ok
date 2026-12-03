@@ -1,0 +1,50 @@
+module quickstart;
+
+import "pkg/s3/src/s3" take ObjectStorage, TextPayload, ObjectInfo;
+import "pkg/s3/src/signing" take EnvironmentCredentials;
+import "http/client" take HttpClient;
+import "http/endpoint" take LoopbackEndpoints;
+import "os/environment" take Environment;
+import "time/duration" take Duration;
+import "io/stdout" take Stdout;
+
+// Puts, gets, lists, shares and deletes one object. The server and the
+// credentials come from the environment: S3_ENDPOINT, S3_BUCKET, AWS_REGION,
+// AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY.
+
+async main() is int {
+    let out = Stdout();
+    let environment = Environment();
+
+    // A server on this machine; for a public endpoint, HttpClient() will do.
+    let client = HttpClient(endpoints: LoopbackEndpoints());
+    defer client.close();
+    let storage = ObjectStorage(
+        endpoint: environment.text("S3_ENDPOINT"),
+        credentials: EnvironmentCredentials().credentials(),
+        region: environment.maybe("AWS_REGION").text() else "us-east-1",
+        http: client
+    );
+    let bucket = storage.bucket(environment.text("S3_BUCKET"));
+    if !(await bucket.exists()) {
+        await bucket.create();
+    }
+
+    await bucket.put(key: "quickstart/hello.txt", payload: TextPayload("Hello from Okkama"));
+    let download = await bucket.get("quickstart/hello.txt");
+    out.writeln("get: ", await download.text());
+
+    for await bucket.objects(prefix: "quickstart/") -> entry {
+        out.writeln("listed: ", entry.string());
+    }
+
+    // Anyone with the link may read the object for five minutes.
+    let link = bucket.presigned_get("quickstart/hello.txt", Duration(seconds: 300.rat()));
+    let shared = await client.get(link);
+    out.writeln("presigned GET: ", shared::Head::code, " ", await shared.text());
+
+    await bucket.delete("quickstart/hello.txt");
+    let gone = (await bucket.head("quickstart/hello.txt")) == Maybe<ObjectInfo>.none;
+    out.writeln("deleted: ", gone);
+    0;
+}

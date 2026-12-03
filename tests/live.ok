@@ -1,0 +1,391 @@
+module suite/live;
+
+// The package against a real S3-compatible server (scripts/live-test.sh
+// starts one in Docker and runs this file). Configuration comes from the
+// environment only:
+//
+//     S3_ENDPOINT            http://127.0.0.1:19400 (without it every test is skipped)
+//     S3_BUCKET              a bucket the tests may create and fill
+//     AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_REGION (us-east-1 by default)
+//
+// Every test works under its own prefix and removes what it made.
+
+import "src/s3" take ObjectStorage, Bucket, S3Error, TextPayload, FilePayload, FileSource,
+    ObjectInfo;
+import "src/signing" take EnvironmentCredentials, Credentials;
+import "http/client" take HttpClient;
+import "http/endpoint" take AllEndpoints;
+import "http/body" take BytesBody;
+import "io/stream" take AsyncReading;
+import "async/atomic" take Atomic;
+import "os/environment" take Environment;
+import "fs/temp" take TemporaryDirectory;
+import "fs/file" take File, FileMode;
+import "digest/sha2" take Sha256;
+import "time/clock" take SystemClock;
+import "time/duration" take Duration;
+import "encoding/utf" take Utf8Encoded;
+
+// The bytes PatternSource repeats: 64 KiB of a pattern that is not periodic
+// in 2^n, so a part boundary in the wrong place shows.
+const BLOCK = 65536;
+
+// size bytes of a fixed pattern, read in pieces; it fails with
+// SourceBroke past fail_after bytes.
+object PatternSource does AsyncReading {
+    has size is int;
+    has fail_after is int;
+    has block is @byte;
+    has read is Atomic<int>;
+
+    // size bytes that never fail.
+    PatternSource(size is int) {
+        self.size = size;
+        fail_after = size + 1;
+        block = (0..BLOCK).map() -> n {
+            byte(n % 251);
+        };
+        read = Atomic(0);
+    }
+
+    // size bytes, failing once more than fail_after were read.
+    PatternSource(size is int, fail_after is int) {
+        self.size = size;
+        self.fail_after = fail_after;
+        block = (0..BLOCK).map() -> n {
+            byte(n % 251);
+        };
+        read = Atomic(0);
+    }
+
+    // The next piece; [] at the end.
+    async bytes(limit is int) is @byte {
+        let done = read.value();
+        confirm done <= fail_after else throw SourceBroke.midway(done);
+        let start = done % BLOCK;
+        let wanted = if limit < size - done: limit else: size - done;
+        let count = if wanted < BLOCK - start: wanted else: BLOCK - start;
+        read.replace(done + count);
+        block.slice(start, start + count);
+    }
+
+    // The SHA-256 of all size bytes.
+    digest() is string {
+        let whole = size / BLOCK;
+        let full = (0..int(whole)).reduce(Sha256()) -> digest, n {
+            digest.state(block);
+        };
+        full.state(block.take(size % BLOCK)).hex();
+    }
+}
+
+// A source that broke on purpose.
+enum SourceBroke is Error = (
+    // It broke after at bytes.
+    midway(at is int)
+);
+
+// The server under test, from the environment.
+object Live {
+    has environment is Environment;
+
+    // The process environment.
+    Live() {
+        environment = Environment();
+    }
+
+    // Whether a server was given.
+    configured() is bool {
+        environment.membership("S3_ENDPOINT");
+    }
+
+    // The storage, through client.
+    storage(client is HttpClient) is ObjectStorage {
+        ObjectStorage(
+            endpoint: environment.text("S3_ENDPOINT"),
+            credentials: EnvironmentCredentials(environment).credentials(),
+            region: environment.maybe("AWS_REGION").text() else "us-east-1",
+            http: client
+        );
+    }
+
+    // The storage with a wrong secret.
+    forged(client is HttpClient) is ObjectStorage {
+        ObjectStorage(
+            endpoint: environment.text("S3_ENDPOINT"),
+            credentials: Credentials(
+                access_key: environment.text("AWS_ACCESS_KEY_ID"),
+                secret_key: "not-the-secret-0042"
+            ),
+            region: environment.maybe("AWS_REGION").text() else "us-east-1",
+            http: client
+        );
+    }
+
+    // The test bucket, made when it is missing.
+    async bucket(client is HttpClient) is Bucket {
+        let bucket = self.storage(client).bucket(environment.text("S3_BUCKET"));
+        if !(await bucket.exists()) {
+            await bucket.create();
+        }
+        bucket;
+    }
+}
+
+// Removes every object under prefix.
+object Sweep {
+    has bucket is Bucket;
+
+    // A sweep of bucket.
+    Sweep(:bucket);
+
+    // Deletes the objects under prefix and aborts its pending uploads.
+    async under(prefix is string) is void {
+        for await bucket.objects(prefix: prefix) -> entry {
+            await bucket.delete(entry.key());
+        }
+        for (await bucket.uploads(prefix: prefix)) -> upload {
+            await upload.abort();
+        }
+    }
+}
+
+async test "objects go in, come out whole, are described and deleted" {
+    let live = Live();
+    if !live.configured() {
+        test.skip("S3_ENDPOINT is not set");
+    }
+    let client = HttpClient(endpoints: AllEndpoints());
+    defer client.close();
+    let bucket = await live.bucket(client);
+    let key = "roundtrip/dir/sub dir/\u{fc}n\u{ef}+=&$@,;:'!()*~ %41.txt";
+    let etag = await bucket.put(
+        key: key,
+        payload: TextPayload("hello, object storage"),
+        metadata: ["Owner": "ada"]
+    );
+    test.is(etag.length(), 32);
+    match await bucket.head(key) {
+        case Maybe.some(info) {
+            test.is(info.size(), 21);
+            test.is(info.etag(), etag);
+            test.is(info.media_type(), "text/plain; charset=utf-8");
+            test.is(info.metadata()["owner"] else "", "ada");
+        }
+        case Maybe.none {
+            test.fail("the object is not there");
+        }
+    }
+    let download = await bucket.get(key);
+    test.is(download.info().size(), 21);
+    test.is(await download.text(), "hello, object storage");
+    let missing = test.throws(S3Error) {
+        await bucket.get("roundtrip/none");
+    };
+    match missing {
+        case S3Error.refused(status, code, _, _) {
+            test.is(status, 404);
+            test.is(code, "NoSuchKey");
+        }
+        else {
+            test.fail("not a refusal: " + missing.text());
+        }
+    }
+    await bucket.delete(key);
+    test.is(await bucket.head(key), Maybe<ObjectInfo>.none);
+    await bucket.delete(key);
+}
+
+async test "a file is streamed up and down and comes back byte for byte" {
+    let live = Live();
+    if !live.configured() {
+        test.skip("S3_ENDPOINT is not set");
+    }
+    let client = HttpClient(endpoints: AllEndpoints());
+    defer client.close();
+    let bucket = await live.bucket(client);
+    let scratch = TemporaryDirectory(prefix: "okkama-s3-");
+    defer scratch.close();
+    let original = scratch.path().child("original.bin");
+    let source = PatternSource(size: 3 * 1048576 + 12345);
+    let file = File(path: original, mode: FileMode.writing);
+    loop {
+        let piece = await source.bytes(262144);
+        last if piece.size() == 0;
+        file.binary().write(piece);
+    }
+    file.close();
+    await bucket.put(key: "files/original.bin", payload: FilePayload(path: original));
+    let download = await bucket.get("files/original.bin");
+    let copy = scratch.path().child("copy.bin");
+    test.is(await download.saved(copy), 3 * 1048576 + 12345);
+    test.is(FilePayload(path: copy).digest(), source.digest());
+    let reader = FileSource(path: original);
+    defer reader.close();
+    await bucket.upload(key: "files/multipart.bin", source: reader, part_size: 5242880);
+    test.is(
+        (await bucket.head("files/multipart.bin") else throw S3Error.malformed("no object")).size(),
+        3 * 1048576 + 12345
+    );
+    await Sweep(bucket: bucket).under("files/");
+}
+
+async test "listing pages through every object and groups by delimiter" {
+    let live = Live();
+    if !live.configured() {
+        test.skip("S3_ENDPOINT is not set");
+    }
+    let client = HttpClient(endpoints: AllEndpoints());
+    defer client.close();
+    let bucket = await live.bucket(client);
+    await Sweep(bucket: bucket).under("list/");
+    let names = ["a/1", "a/2", "b/1", "c", "d", "e", "f"];
+    for names -> name {
+        await bucket.put(key: "list/" + name, payload: TextPayload(name));
+    }
+    let first = await bucket.page(prefix: "list/", size: 3);
+    test.is(
+        first.entries().map() -> entry {
+            entry.key();
+        },
+        ["list/a/1", "list/a/2", "list/b/1"]
+    );
+    let token = first.continuation() else "";
+    test.ok(token != "");
+    let second = await bucket.page(prefix: "list/", size: 3, token: token);
+    test.is(second.entries()[0].key(), "list/c");
+    let seen = Atomic("");
+    let count = Atomic(0);
+    for await bucket.objects(prefix: "list/", page_size: 3) -> entry {
+        seen.replace(seen.value() + entry.key().slice(5, entry.key().length()) + ",");
+        count.replace(count.value() + 1);
+    }
+    test.is(seen.value(), "a/1,a/2,b/1,c,d,e,f,");
+    test.is(count.value(), 7);
+    let grouped = await bucket.page(prefix: "list/", delimiter: "/");
+    test.is(grouped.prefixes(), ["list/a/", "list/b/"]);
+    test.is(grouped.entries().size(), 4);
+    test.is(grouped.continuation(), Maybe<string>.none);
+    await Sweep(bucket: bucket).under("list/");
+    test.is((await bucket.page(prefix: "list/")).entries().size(), 0);
+}
+
+async test "a multipart upload of a stream makes one object of all its parts" {
+    let live = Live();
+    if !live.configured() {
+        test.skip("S3_ENDPOINT is not set");
+    }
+    let client = HttpClient(endpoints: AllEndpoints());
+    defer client.close();
+    let bucket = await live.bucket(client);
+    let size = 11 * 1048576 + 777;
+    let source = PatternSource(size: size);
+    let etag = await bucket.upload(key: "multipart/whole.bin", source: source, part_size: 5242880);
+    test.ok(etag.ends_with("-3"));
+    let download = await bucket.get("multipart/whole.bin");
+    test.is(download.info().size(), size);
+    let digest = Atomic(Sha256());
+    loop {
+        let piece = await download.bytes(262144);
+        last if piece.size() == 0;
+        digest.replace(digest.value().state(piece));
+    }
+    test.is(digest.value().hex(), source.digest());
+    test.is((await bucket.uploads(prefix: "multipart/whole.bin")).size(), 0);
+    await Sweep(bucket: bucket).under("multipart/");
+}
+
+async test "a failed multipart upload is aborted and leaves no parts behind" {
+    let live = Live();
+    if !live.configured() {
+        test.skip("S3_ENDPOINT is not set");
+    }
+    let client = HttpClient(endpoints: AllEndpoints());
+    defer client.close();
+    let bucket = await live.bucket(client);
+    // Leftovers of an earlier run (MinIO lists uploads by whole key only).
+    await Sweep(bucket: bucket).under("broken/manual.bin");
+    await Sweep(bucket: bucket).under("broken/stream.bin");
+
+    // A pending upload shows in ListMultipartUploads until it is aborted.
+    // MinIO lists uploads only for a prefix that is a whole key, so every
+    // check names the key.
+    let manual = await bucket.multipart(key: "broken/manual.bin");
+    await manual.part(1, Utf8Encoded("first part").bytes());
+    let pending = await bucket.uploads(prefix: "broken/manual.bin");
+    test.is(
+        pending.map() -> upload {
+            upload.id();
+        },
+        [manual.id()]
+    );
+    await manual.abort();
+    test.is((await bucket.uploads(prefix: "broken/manual.bin")).size(), 0);
+
+    // The source breaks after the first part went up: upload() aborts.
+    let source = PatternSource(size: 20 * 1048576, fail_after: 6 * 1048576);
+    let failure = test.throws(SourceBroke) {
+        await bucket.upload(key: "broken/stream.bin", source: source, part_size: 5242880);
+    };
+    test.ok(failure != SourceBroke.midway(0));
+    test.is((await bucket.uploads(prefix: "broken/stream.bin")).size(), 0);
+    test.is(await bucket.head("broken/stream.bin"), Maybe<ObjectInfo>.none);
+}
+
+async test "a presigned URL works without credentials until it expires" {
+    let live = Live();
+    if !live.configured() {
+        test.skip("S3_ENDPOINT is not set");
+    }
+    let client = HttpClient(endpoints: AllEndpoints());
+    defer client.close();
+    let bucket = await live.bucket(client);
+    let anonymous = HttpClient(endpoints: AllEndpoints());
+    defer anonymous.close();
+
+    let upload_url = bucket.presigned_put("presigned/sent.txt", Duration(seconds: 60.rat()));
+    let sent = await anonymous.put(
+        url: upload_url,
+        body: BytesBody(bytes: Utf8Encoded("via a presigned PUT").bytes())
+    );
+    test.is(sent::Head::code, 200);
+    test.is(await (await bucket.get("presigned/sent.txt")).text(), "via a presigned PUT");
+
+    let url = bucket.presigned_get("presigned/sent.txt", Duration(seconds: 2.rat()));
+    test.ok(!url.contains("not-the-secret") && url.contains("X-Amz-Signature="));
+    let fresh = await anonymous.get(url);
+    test.is(fresh::Head::code, 200);
+    test.is(await fresh.text(), "via a presigned PUT");
+    await SystemClock().wait(Duration(seconds: 4.rat()));
+    let stale = await anonymous.get(url);
+    test.is(stale::Head::code, 403);
+    test.ok((await stale.text()).contains("AccessDenied"));
+    await Sweep(bucket: bucket).under("presigned/");
+}
+
+async test "a wrong secret is refused, and the refusal does not show it" {
+    let live = Live();
+    if !live.configured() {
+        test.skip("S3_ENDPOINT is not set");
+    }
+    let client = HttpClient(endpoints: AllEndpoints());
+    defer client.close();
+    let bucket = live.forged(client).bucket(Environment().text("S3_BUCKET"));
+    let refused = test.throws(S3Error) {
+        await bucket.put(key: "forged.txt", payload: TextPayload("no"));
+    };
+    match refused {
+        case S3Error.refused(status, code, _, _) {
+            test.is(status, 403);
+            test.is(code, "SignatureDoesNotMatch");
+        }
+        else {
+            test.fail("not a refusal: " + refused.text());
+        }
+    }
+    test.ok(!refused.text().contains("not-the-secret-0042"));
+}
+
+main() is int {
+    0;
+}
