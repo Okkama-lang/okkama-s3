@@ -8,10 +8,7 @@ Signature Version 4. Pure Okkama over the standard library (`http`, `digest/sha2
 
 Status: 0.1.0, work in progress on branch `work/s3-package`. Not released, not tagged.
 
-License: not chosen yet. The owner has not picked a license for this repository; until he does,
-no license is granted. Do not add one without his decision. The SigV4 test vectors in
-`tests/vectors/sigv4` are AWS's, under the Apache License 2.0 (see the `LICENSE`, `NOTICE` and
-`SOURCE.md` files there).
+License: MIT OR Apache-2.0, at your option; see [License](#license).
 
 ## What is tested, and what is not
 
@@ -308,3 +305,20 @@ Everything S3 needs is in std 0.7.2: an HTTP/1.1 client with streaming request a
 bodies, SHA-256, HMAC-SHA256 over `SecretBytes`, an XML parser and the clock. The local Rust SDK
 (Okkama-lang/okkama#1238) is not used: there is no primitive missing that would justify native
 code, and staying in Okkama keeps the package free of a native build and of the unpublished SDK.
+
+## License
+
+Licensed under either of
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE) or
+  <https://www.apache.org/licenses/LICENSE-2.0>)
+- MIT license ([LICENSE-MIT](LICENSE-MIT) or <https://opensource.org/licenses/MIT>)
+
+at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in
+this package by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without
+any additional terms or conditions.
+
+The SigV4 test vectors in `tests/vectors/sigv4` are AWS's, under the Apache License 2.0 (see the
+`LICENSE`, `NOTICE` and `SOURCE.md` files there); they are not covered by the licenses above.
