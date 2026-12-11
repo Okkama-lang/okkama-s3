@@ -8,10 +8,7 @@ Signature Version 4. Pure Okkama over the standard library (`http`, `digest/sha2
 
 Status: 0.1.0, work in progress on branch `work/s3-package`. Not released, not tagged.
 
-License: not chosen yet. The owner has not picked a license for this repository; until he does,
-no license is granted. Do not add one without his decision. The SigV4 test vectors in
-`tests/vectors/sigv4` are AWS's, under the Apache License 2.0 (see the `LICENSE`, `NOTICE` and
-`SOURCE.md` files there).
+License: MIT OR Apache-2.0, at your option; see [License](#license).
 
 ## What is tested, and what is not
 
@@ -26,7 +23,7 @@ Amazon S3 API Reference (GET with a range, PUT, GET `?lifecycle`, list objects, 
 
 | Component | Version | Notes |
 |---|---|---|
-| Okkama / Blade | 0.7.2 (released archives, sha256-checked) | std `http`, `digest/sha2`, `crypto/hmac`, `xml`, `fs`, `time` |
+| Okkama / Blade | 0.7.5 (released archives, sha256-checked) | std `http`, `digest/sha2`, `crypto/hmac`, `xml`, `fs`, `time` |
 | MinIO | `RELEASE.2025-09-07T16-13-09Z` | tested live; the official linux binary from the GitHub release (MinIO publishes no images any more), sha256 pinned in `scripts/s3-server.sh`, run in `debian:12-slim` |
 | Versity S3 Gateway | `v1.11.0` (image pinned by digest) | tested live, POSIX backend |
 | AWS S3 | — | **not tested** (see above) |
@@ -34,8 +31,8 @@ Amazon S3 API Reference (GET with a range, PUT, GET `?lifecycle`, list objects, 
 
 | Platform | Unit tests, clean Blade project | Live tests |
 |---|---|---|
-| macOS arm64 | verified locally (released macOS archive) | verified locally (Docker Desktop, both servers) |
-| Linux x86_64 | verified locally: released Linux archive, `scripts/check.sh` from a clean copy in a linux/amd64 container under emulation | verified locally: `tests/live.ok` and the quickstart through `blade run` in a linux/amd64 container sharing MinIO's network; and `scripts/live-test.sh` (both servers) in CI on `ubuntu-24.04` |
+| macOS arm64 | verified locally (released 0.7.5 macOS archive) | verified locally (Docker Desktop, both servers) |
+| Linux x86_64 | CI on `ubuntu-24.04` (released 0.7.5 archive) | CI on `ubuntu-24.04`: `scripts/live-test.sh` against both servers, the quickstart through `blade run` |
 
 CI: [.github/workflows/ci.yml](.github/workflows/ci.yml), on every pull request and on pushes
 to `main` and `work/**`: one job for format, check, lint, unit tests, the README quickstart and
@@ -282,9 +279,9 @@ which avoids a second, larger growth that whole-body (`ByteBody`) writes showed.
 
 | What | How | Needs |
 |---|---|---|
-| format, check, lint, unit tests, README quickstart, clean Blade project (sync, build) | `scripts/check.sh` | okkama + blade 0.7.2 |
+| format, check, lint, unit tests, README quickstart, clean Blade project (sync, build) | `scripts/check.sh` | okkama + blade 0.7.5 |
 | live tests against MinIO and the Versity gateway, quickstart through `blade run` | `scripts/live-test.sh` (or `scripts/live-test.sh minio`) | Docker as well |
-| install a pinned toolchain | `scripts/install-okkama.sh 0.7.2 macos-aarch64 PREFIX` | curl |
+| install a pinned toolchain | `scripts/install-okkama.sh 0.7.5 macos-aarch64 PREFIX` | curl |
 
 - `tests/sigv4_vectors.ok`: every vector of AWS's SigV4 signing suite (copied from
   `awslabs/aws-c-auth`, see `tests/vectors/sigv4/SOURCE.md`): canonical request, string to sign,
@@ -308,3 +305,20 @@ Everything S3 needs is in std 0.7.2: an HTTP/1.1 client with streaming request a
 bodies, SHA-256, HMAC-SHA256 over `SecretBytes`, an XML parser and the clock. The local Rust SDK
 (Okkama-lang/okkama#1238) is not used: there is no primitive missing that would justify native
 code, and staying in Okkama keeps the package free of a native build and of the unpublished SDK.
+
+## License
+
+Licensed under either of
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE) or
+  <https://www.apache.org/licenses/LICENSE-2.0>)
+- MIT license ([LICENSE-MIT](LICENSE-MIT) or <https://opensource.org/licenses/MIT>)
+
+at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in
+this package by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without
+any additional terms or conditions.
+
+The SigV4 test vectors in `tests/vectors/sigv4` are AWS's, under the Apache License 2.0 (see the
+`LICENSE`, `NOTICE` and `SOURCE.md` files there); they are not covered by the licenses above.

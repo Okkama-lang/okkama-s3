@@ -11,7 +11,7 @@
 #     dependency: blade sync and blade build of the quickstart (it is run
 #     against a server by scripts/live-test.sh).
 #
-# Needs okkama and blade (0.7.2) on PATH, rsync and python3. Run it from
+# Needs okkama and blade (0.7.5) on PATH, rsync and python3. Run it from
 # anywhere; it works in the repository root.
 set -euo pipefail
 here="$(cd "$(dirname "$0")/.." && pwd)"
