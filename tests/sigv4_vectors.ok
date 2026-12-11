@@ -1,0 +1,329 @@
+module suite/sigv4_vectors;
+
+// AWS's Signature Version 4 test suite (tests/vectors/sigv4, see SOURCE.md
+// there) against src/signing: for every vector, header signing and query
+// signing (presigned URLs) must give the published canonical request, string
+// to sign and signature, and the Authorization header of the signed request.
+//
+// The suite signs for a generic service, so two of its options are not S3's
+// and live here, in the test, not in the package: "normalize" removes dot
+// segments and repeated slashes from the path (S3 never does), and
+// "omit_session_token" leaves the token out of the signature. Run from the
+// repository root, or set SIGV4_VECTORS to the vector directory.
+
+import "src/signing" take Signer, Credentials, CanonicalRequest, QueryPair, SigningTime,
+    AwsPathEncoded;
+import "http/header" take Header;
+import "digest/sha2" take Sha256;
+import "json" take ParsedJson, Json;
+import "fs/path" take Path;
+import "fs/file" take File;
+import "fs/directory" take Directory, DirectoryEntries;
+import "fs/stat" take FileKind;
+import "os/environment" take Environment;
+import "time/rfc3339" take Rfc3339;
+import "url/percent" take PercentDecoded;
+
+// The number of vectors in the copied suite; a missing directory fails.
+const VECTOR_COUNT = 38;
+
+// A raw request as request.txt writes it: a request line, header lines
+// (a line starting with a space or a tab continues the one before), a blank
+// line and the body.
+object RawRequest {
+    has text is string;
+
+    // The text of request.txt.
+    RawRequest(:text);
+
+    // The method, such as "GET".
+    method() is string {
+        text.split(" ")[0];
+    }
+
+    // The path before any "?", as written.
+    path() is string {
+        self.target().split("?")[0];
+    }
+
+    // The query pairs, decoded.
+    query() is @QueryPair {
+        let parts = self.target().split("?");
+        if parts.size() < 2 {
+            let nothing is @QueryPair = [];
+            return nothing;
+        }
+        parts[1].split("&").map() -> item {
+            let at = item.find("=") else item.length();
+            let name = PercentDecoded(item.slice(0, at)).string();
+            let value = if at < item.length() {
+                PercentDecoded(item.slice(at + 1, item.length())).string();
+            }
+            else {
+                "";
+            };
+            QueryPair(name: name, value: value);
+        };
+    }
+
+    // The header fields, continuation lines joined with one space.
+    headers() is @Header {
+        let lines = self.head().split("\n").drop(1);
+        let empty is @string = [];
+        let logical = lines.reduce(empty) -> joined, line {
+            if line.starts_with(" ") || line.starts_with("\t") {
+                joined.replaced(joined.size() - 1, joined.last() + " " + line.trim());
+            }
+            else {
+                joined + [line];
+            }
+        };
+        logical.filter() -> line {
+            line != "";
+        }.map() -> line {
+            let at = line.find(":") else line.length();
+            Header(name: line.slice(0, at), value: line.slice(at + 1, line.length()).trim());
+        };
+    }
+
+    // The body after the blank line; "" without one.
+    body() is string {
+        match text.find("\n\n") {
+            case Maybe.some(at): text.slice(at + 2, text.length());
+            case Maybe.none: "";
+        }
+    }
+
+    // The request line's target: everything between the method and the
+    // protocol, spaces included.
+    hidden target() is string {
+        let line = text.split("\n")[0];
+        let start = line.find(" ") else 0;
+        line.slice(start + 1, line.length() - " HTTP/1.1".length());
+    }
+
+    // The request line and the header lines.
+    hidden head() is string {
+        match text.find("\n\n") {
+            case Maybe.some(at): text.slice(0, at);
+            case Maybe.none: text;
+        }
+    }
+}
+
+// A path with its dot segments removed and repeated slashes made one, as the
+// suite's "normalize" asks (S3 itself never normalizes).
+object NormalizedPath {
+    has origin is string;
+
+    // The path as written.
+    NormalizedPath(:origin);
+
+    // The normalized path.
+    string() is string {
+        let empty is @string = [];
+        let kept = origin.split("/").reduce(empty) -> stack, segment {
+            if segment == "" || segment == "." {
+                stack;
+            }
+            else if segment == ".." {
+                stack.take(if stack.size() > 0: stack.size() - 1 else: 0);
+            }
+            else {
+                stack + [segment];
+            }
+        };
+        if kept.size() == 0 {
+            "/";
+        }
+        else if origin.ends_with("/") {
+            "/" + kept.join("/") + "/";
+        }
+        else {
+            "/" + kept.join("/");
+        }
+    }
+}
+
+// One directory of the suite.
+object Vector {
+    has directory is Path;
+
+    // The vector in directory.
+    Vector(:directory);
+
+    // The vector's name.
+    name() is string {
+        directory.name();
+    }
+
+    // A file of the vector, whole.
+    file(name is string) is string {
+        File(path: directory.child(name)).text().content();
+    }
+
+    // The value of the Authorization line of a signed request file.
+    authorization(name is string) is string {
+        let line = self.file(name).split("\n").find() -> line {
+            line.starts_with("Authorization:");
+        } else "";
+        line.slice("Authorization:".length(), line.length());
+    }
+
+    // context.json.
+    context() is Json {
+        ParsedJson(self.file("context.json")).root();
+    }
+
+    // The credentials the vector signs with, the token left out when the
+    // vector omits it.
+    credentials() is Credentials {
+        let given = self.context().get("credentials");
+        let omitted = self.context().maybe("omit_session_token").boolean() else false;
+        if given.has("token") && !omitted {
+            Credentials(
+                access_key: given.text("access_key_id"),
+                secret_key: given.text("secret_access_key"),
+                session_token: given.text("token")
+            );
+        }
+        else {
+            Credentials(
+                access_key: given.text("access_key_id"),
+                secret_key: given.text("secret_access_key")
+            );
+        }
+    }
+
+    // The signer of the vector's region and service.
+    signer() is Signer {
+        Signer(
+            credentials: self.credentials(),
+            region: self.context().text("region"),
+            service: self.context().text("service")
+        );
+    }
+
+    // The signing time.
+    time() is SigningTime {
+        SigningTime(Rfc3339(self.context().text("timestamp")).instant());
+    }
+
+    // The request's canonical URI.
+    path() is string {
+        let raw = RawRequest(text: self.file("request.txt")).path();
+        if self.context().boolean("normalize") {
+            AwsPathEncoded(NormalizedPath(origin: raw).string()).string();
+        }
+        else {
+            AwsPathEncoded(raw).string();
+        }
+    }
+
+    // The canonical request for header signing: the request's fields and
+    // the X-Amz-* ones the signer adds.
+    header_request() is CanonicalRequest {
+        let raw = RawRequest(text: self.file("request.txt"));
+        let payload = Sha256(raw.body()).hex();
+        let dated = raw.headers() + [Header(name: "X-Amz-Date", value: self.time().stamp())];
+        let hashed = if self.context().boolean("sign_body") {
+            dated + [Header(name: "X-Amz-Content-Sha256", value: payload)];
+        }
+        else {
+            dated;
+        };
+        let fields = match self.credentials().token() {
+            case Maybe.some(token): hashed + [Header(name: "X-Amz-Security-Token", value: token)];
+            case Maybe.none: hashed;
+        };
+        CanonicalRequest(
+            method: raw.method(),
+            path: self.path(),
+            query: raw.query(),
+            headers: fields,
+            payload: payload
+        );
+    }
+
+    // The canonical request for query signing, before the X-Amz-* pairs.
+    query_request() is CanonicalRequest {
+        let raw = RawRequest(text: self.file("request.txt"));
+        CanonicalRequest(
+            method: raw.method(),
+            path: self.path(),
+            query: raw.query(),
+            headers: raw.headers(),
+            payload: Sha256(raw.body()).hex()
+        );
+    }
+
+    // The presigned URL's lifetime, in seconds.
+    expires() is int {
+        self.context().int("expiration_in_seconds");
+    }
+}
+
+// The vectors under the suite's directory, by name.
+object Suite {
+    has root is Path;
+
+    // The suite in root.
+    Suite(:root);
+
+    // Every vector directory, sorted by name.
+    vectors() is @Vector {
+        let found is @Vector = [];
+        let all = DirectoryEntries(origin: Directory(path: root)).reduce(found) -> vectors, entry {
+            if entry.kind() == FileKind.directory {
+                vectors + [Vector(directory: entry.path())];
+            }
+            else {
+                vectors;
+            }
+        };
+        let names = all.map() -> vector {
+            vector.name();
+        }.ordering();
+        names.map() -> name {
+            Vector(directory: root.child(name));
+        };
+    }
+}
+
+test "every SigV4 vector signs as published: header and query (presigned) signing" {
+    let root = Environment().maybe("SIGV4_VECTORS").text() else "tests/vectors/sigv4";
+    let vectors = Suite(root: Path(root)).vectors();
+    test.is(vectors.size(), VECTOR_COUNT);
+    for vectors -> vector {
+        test.case(vector.name()) {
+            let signer = vector.signer();
+            let time = vector.time();
+            let request = vector.header_request();
+            test.text(request.string(), vector.file("header-canonical-request.txt"));
+            test.text(
+                signer.string_to_sign(request, time),
+                vector.file("header-string-to-sign.txt")
+            );
+            test.is(signer.signature(request, time), vector.file("header-signature.txt"));
+            test.is(
+                signer.authorization(request, time),
+                vector.authorization("header-signed-request.txt")
+            );
+
+            let unsigned = vector.query_request();
+            let presigned = unsigned.queried(signer.presigning(unsigned, time, vector.expires()));
+            test.text(presigned.string(), vector.file("query-canonical-request.txt"));
+            test.text(
+                signer.string_to_sign(presigned, time),
+                vector.file("query-string-to-sign.txt")
+            );
+            test.is(signer.signature(presigned, time), vector.file("query-signature.txt"));
+            let query = signer.presigned_query(unsigned, time, vector.expires());
+            test.ok(query.ends_with("&X-Amz-Signature=" + vector.file("query-signature.txt")));
+        };
+    }
+}
+
+main() is int {
+    0;
+}

@@ -1,0 +1,528 @@
+module s3/signing;
+
+import "digest/sha2" take Sha256;
+import "crypto/hmac" take Hmac, HmacHash;
+import "crypto/secret" take SecretBytes;
+import "encoding/utf" take Utf8Encoded, Utf8Decoded;
+import "encoding/hex" take HexEncoded;
+import "compare" take Comparing, Order;
+import "http/header" take Header;
+import "time/clock" take Instant;
+import "time/duration" take Duration;
+import "os/environment" take Environment;
+
+// AWS Signature Version 4 (SigV4), the request signing S3 and S3-compatible
+// servers check, in pure Okkama over std's SHA-256 and HMAC.
+//
+//     let signer = Signer(credentials: credentials, region: "us-east-1", service: "s3");
+//     let request = CanonicalRequest(
+//         method: "GET",
+//         path: "/photos/cat.jpg",
+//         query: [],
+//         headers: [Header(name: "Host", value: "s3.example.test"), Header(name: "X-Amz-Date", value: time.stamp())],
+//         payload: EMPTY_PAYLOAD
+//     );
+//     let authorization = signer.authorization(request, time);
+//
+// Credentials keep the secret key in a SecretBytes: printing or comparing them
+// never shows it, and no error this package throws carries it.
+
+// The SHA-256 of an empty payload, as lowercase hex.
+const EMPTY_PAYLOAD = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+// The payload hash of a request whose body is not signed (S3 accepts it for
+// presigned URLs and over TLS).
+const UNSIGNED_PAYLOAD = "UNSIGNED-PAYLOAD";
+
+// The only algorithm this package signs with.
+const ALGORITHM = "AWS4-HMAC-SHA256";
+
+// Hex digits as SigV4 writes escapes: upper case.
+hidden const HEX_DIGITS = [
+    "0",
+    "1",
+    "2",
+    "3",
+    "4",
+    "5",
+    "6",
+    "7",
+    "8",
+    "9",
+    "A",
+    "B",
+    "C",
+    "D",
+    "E",
+    "F"
+];
+
+// Credentials were missing or not usable; the cases name what, never a value.
+enum MissingCredentials is Error = (
+    // An environment variable that must be set is not.
+    variable(name is string),
+    // A credential that must not be empty is.
+    empty(part is string)
+);
+
+// An access key and its secret, with a session token for temporary
+// credentials. The key id, the secret and the token are each kept in a
+// SecretBytes: string() shows only the first four characters of the key id,
+// and nothing else ever prints them.
+object Credentials {
+    has access_key is SecretBytes;
+    has secret_key is SecretBytes;
+    has session_token is Maybe<SecretBytes>;
+
+    // Long-term credentials: an access key id and its secret.
+    Credentials(access_key is string, secret_key is string) {
+        confirm access_key != "" else throw MissingCredentials.empty("access key");
+        confirm secret_key != "" else throw MissingCredentials.empty("secret key");
+        self.access_key = SecretBytes(access_key);
+        self.secret_key = SecretBytes(secret_key);
+        session_token = Maybe<SecretBytes>.none;
+    }
+
+    // Temporary credentials: an access key id, its secret and a session token.
+    Credentials(access_key is string, secret_key is string, session_token is string) {
+        confirm access_key != "" else throw MissingCredentials.empty("access key");
+        confirm secret_key != "" else throw MissingCredentials.empty("secret key");
+        confirm session_token != "" else throw MissingCredentials.empty("session token");
+        self.access_key = SecretBytes(access_key);
+        self.secret_key = SecretBytes(secret_key);
+        self.session_token = Maybe.some(SecretBytes(session_token));
+    }
+
+    // The credentials, redacted: the first four characters of the key id.
+    string() is string {
+        let id = self.key_id();
+        let shown = if id.length() > 8 {
+            id.slice(0, 4) + "...";
+        }
+        else {
+            "...";
+        };
+        "Credentials(access key " + shown + ", secret redacted" + match session_token {
+            case Maybe.some(_): ", session token redacted)";
+            case Maybe.none: ")";
+        };
+    }
+
+    // The Credential= value of an Authorization header or a presigned URL:
+    // the key id, then the scope.
+    credential(scope is SigningScope) is string {
+        self.key_id() + "/" + scope.string();
+    }
+
+    // The session token, for X-Amz-Security-Token; none for long-term
+    // credentials.
+    token() is Maybe<string> {
+        match session_token {
+            case Maybe.some(token): Maybe.some(TokenText(token).string());
+            case Maybe.none: Maybe<string>.none;
+        }
+    }
+
+    // The tag of text under the signing key of scope: HMAC-SHA256 chained
+    // over the day, the region, the service and "aws4_request".
+    tag(scope is SigningScope, text is string) is @byte {
+        let start = SecretBytes(Utf8Encoded("AWS4").bytes() + secret_key.export_bytes());
+        let key = scope.derived(start);
+        Hmac(HmacHash.sha256, key, text).bytes();
+    }
+
+    // The key id as text.
+    hidden key_id() is string {
+        TokenText(access_key).string();
+    }
+}
+
+// A secret held as text, read back for the one place it must be sent.
+hidden object TokenText {
+    has origin is SecretBytes;
+
+    TokenText(origin is SecretBytes) {
+        self.origin = origin;
+    }
+
+    string() is string {
+        Utf8Decoded(origin.export_bytes()).string();
+    }
+}
+
+// Credentials from the standard AWS variables: AWS_ACCESS_KEY_ID,
+// AWS_SECRET_ACCESS_KEY and, for temporary credentials, AWS_SESSION_TOKEN.
+// A missing variable is MissingCredentials.variable(name); the values never
+// appear in an error.
+object EnvironmentCredentials {
+    has environment is Environment;
+
+    // The process environment, or the one given (tests).
+    EnvironmentCredentials(environment is Environment = Environment()) {
+        self.environment = environment;
+    }
+
+    // The credentials the variables name.
+    credentials() is Credentials {
+        let id = environment.maybe("AWS_ACCESS_KEY_ID")
+            .text() else throw MissingCredentials.variable("AWS_ACCESS_KEY_ID");
+        let secret = environment.maybe("AWS_SECRET_ACCESS_KEY")
+            .text() else throw MissingCredentials.variable("AWS_SECRET_ACCESS_KEY");
+        match environment.maybe("AWS_SESSION_TOKEN").text() {
+            case Maybe.some(token) {
+                if token == "" {
+                    Credentials(access_key: id, secret_key: secret);
+                }
+                else {
+                    Credentials(access_key: id, secret_key: secret, session_token: token);
+                }
+            }
+            case Maybe.none {
+                Credentials(access_key: id, secret_key: secret);
+            }
+        }
+    }
+}
+
+// The moment a request is signed at, in the two spellings SigV4 uses.
+object SigningTime {
+    has seconds is int;
+
+    // instant, to the whole second.
+    SigningTime(instant is Instant) {
+        seconds = int(instant.unix_duration().nanoseconds() / 1000000000);
+    }
+
+    // The X-Amz-Date form: "20150830T123600Z".
+    stamp() is string {
+        Instant(Duration(seconds: seconds.rat())).string().replace("-", "").replace(":", "");
+    }
+
+    // The day of the scope: "20150830".
+    day() is string {
+        self.stamp().slice(0, 8);
+    }
+
+    // The instant it stands for.
+    instant() is Instant {
+        Instant(Duration(seconds: seconds.rat()));
+    }
+}
+
+// The scope a signature is good for: a day, a region and a service.
+object SigningScope {
+    has day is string;
+    has region is string;
+    has service is string;
+
+    // The scope of time in region for service.
+    SigningScope(time is SigningTime, region is string, service is string) {
+        day = time.day();
+        self.region = region;
+        self.service = service;
+    }
+
+    // "20150830/us-east-1/s3/aws4_request".
+    string() is string {
+        day + "/" + region + "/" + service + "/aws4_request";
+    }
+
+    // The signing key: start (AWS4 and the secret) chained over the scope.
+    derived(start is SecretBytes) is SecretBytes {
+        [day, region, service, "aws4_request"].reduce(start) -> key, part {
+            SecretBytes(Hmac(HmacHash.sha256, key, part).bytes());
+        };
+    }
+}
+
+// Text percent-encoded as SigV4 asks: every byte of its UTF-8 but the
+// unreserved A-Z a-z 0-9 - _ . ~ becomes %XX with upper-case hex.
+object AwsEncoded {
+    has origin is string;
+
+    // origin, to be encoded whole: a query name or value.
+    AwsEncoded(origin is string) {
+        self.origin = origin;
+    }
+
+    // The encoded text.
+    string() is string {
+        Escapes(kept_slash: false).string(origin);
+    }
+}
+
+// A path encoded as SigV4 asks for S3: each segment as AwsEncoded does, the
+// slashes between them kept.
+object AwsPathEncoded {
+    has origin is string;
+
+    // origin, a decoded path such as "/bucket/a key/b".
+    AwsPathEncoded(origin is string) {
+        self.origin = origin;
+    }
+
+    // The encoded path.
+    string() is string {
+        Escapes(kept_slash: true).string(origin);
+    }
+}
+
+// The escaping both encoders share.
+hidden object Escapes {
+    has kept_slash is bool;
+
+    Escapes(:kept_slash);
+
+    string(text is string) is string {
+        Utf8Encoded(text).bytes().map() -> b {
+            let code = b.int();
+            if self.unreserved(code) || (kept_slash && code == 47) {
+                code.char().string();
+            }
+            else {
+                "%" + HEX_DIGITS[int(code / 16)] + HEX_DIGITS[code % 16];
+            }
+        }.join("");
+    }
+
+    unreserved(code is int) is bool {
+        (code >= 65 && code <= 90)
+            || (code >= 97 && code <= 122)
+            || (code >= 48 && code <= 57)
+            || code == 45
+            || code == 46
+            || code == 95
+            || code == 126;
+    }
+}
+
+// One query parameter of a request, decoded; it sorts as SigV4 sorts the
+// canonical query: by encoded name, then by encoded value.
+object QueryPair does Comparing<QueryPair> {
+    has name is string;
+    has value is string;
+
+    // name=value, both decoded.
+    QueryPair(:name, :value);
+
+    // "name=value", both encoded.
+    string() is string {
+        AwsEncoded(name).string() + "=" + AwsEncoded(value).string();
+    }
+
+    // The order of the canonical query.
+    order(other is QueryPair) is Order {
+        other.ranking(AwsEncoded(name).string(), AwsEncoded(value).string());
+    }
+
+    // How a pair with this encoded name and value sorts against this one.
+    ranking(encoded_name is string, encoded_value is string) is Order {
+        let by_name = encoded_name.order(AwsEncoded(name).string());
+        if by_name != Order.equal {
+            by_name;
+        }
+        else {
+            encoded_value.order(AwsEncoded(value).string());
+        }
+    }
+}
+
+// A request in the canonical form SigV4 hashes. path is already the
+// canonical URI (AwsPathEncoded for S3); query holds decoded pairs; headers
+// are the fields to sign, each name once or more (repeats are joined with
+// commas); payload is the hex SHA-256 of the body or UNSIGNED_PAYLOAD.
+object CanonicalRequest {
+    has method is string;
+    has path is string;
+    has query is @QueryPair;
+    has headers is @Header;
+    has payload is string;
+
+    // The request to sign.
+    CanonicalRequest(:method, :path, :query, :headers, :payload);
+
+    // The signed header names, lower case, sorted and joined with ";".
+    signed_headers() is string {
+        self.fields().keys().join(";");
+    }
+
+    // The canonical request text.
+    string() is string {
+        let fields = self.fields();
+        let lines = fields.keys().map() -> name {
+            name + ":" + fields[name] + "\n";
+        }.join("");
+        let canonical_query = query.ordering().map() -> pair {
+            pair.string();
+        }.join("&");
+        [method, path, canonical_query, lines, self.signed_headers(), payload].join("\n");
+    }
+
+    // The canonical request with more query pairs (a presigned URL's).
+    queried(pairs is @QueryPair) is CanonicalRequest {
+        CanonicalRequest(
+            method: method,
+            path: path,
+            query: query + pairs,
+            headers: headers,
+            payload: payload
+        );
+    }
+
+    // The canonical query string, sorted and encoded.
+    query_string() is string {
+        query.ordering().map() -> pair {
+            pair.string();
+        }.join("&");
+    }
+
+    // Lower-case name to canonical value: trimmed, inner runs of spaces and
+    // tabs made one space, repeats joined with commas in order.
+    hidden fields() is %string:string {
+        let empty is %string:string = [:];
+        headers.reduce(empty) -> fields, header {
+            let name = header.name().lowercase();
+            let shown = CompactValue(header.value()).string();
+            fields + [name: if fields.has(name) {
+                fields[name] + "," + shown;
+            }
+            else {
+                shown;
+            }];
+        };
+    }
+}
+
+// A header value as SigV4 canonicalizes it.
+hidden object CompactValue {
+    has origin is string;
+
+    CompactValue(origin is string) {
+        self.origin = origin;
+    }
+
+    string() is string {
+        let words = origin.replace("\t", " ").split(" ").filter() -> word {
+            word != "";
+        };
+        words.join(" ");
+    }
+}
+
+// Signs canonical requests with credentials for a region and a service.
+object Signer {
+    has credentials is Credentials;
+    has region is string;
+    has service is string;
+
+    // A signer for service ("s3") in region.
+    Signer(:credentials, :region, :service);
+
+    // The session token of the credentials, sent as X-Amz-Security-Token.
+    token() is Maybe<string> {
+        credentials.token();
+    }
+
+    // The scope of a request signed at time.
+    scope(time is SigningTime) is SigningScope {
+        SigningScope(time: time, region: region, service: service);
+    }
+
+    // The string to sign for request at time.
+    string_to_sign(request is CanonicalRequest, time is SigningTime) is string {
+        [ALGORITHM, time.stamp(), self.scope(time).string(), Sha256(request.string()).hex()].join(
+            "\n"
+        );
+    }
+
+    // The signature, lowercase hex.
+    signature(request is CanonicalRequest, time is SigningTime) is string {
+        HexEncoded(credentials.tag(self.scope(time), self.string_to_sign(request, time))).string();
+    }
+
+    // The Authorization header's value for request at time.
+    authorization(request is CanonicalRequest, time is SigningTime) is string {
+        ALGORITHM + " Credential=" + credentials.credential(self.scope(time)) + ", SignedHeaders=" +
+            request.signed_headers() + ", Signature=" + self.signature(request, time);
+    }
+
+    // The X-Amz-* query pairs of a presigned URL, before its signature.
+    presigning(request is CanonicalRequest, time is SigningTime, expires is int) is @QueryPair {
+        let pairs = [
+            QueryPair(name: "X-Amz-Algorithm", value: ALGORITHM),
+            QueryPair(name: "X-Amz-Credential", value: credentials.credential(self.scope(time))),
+            QueryPair(name: "X-Amz-Date", value: time.stamp()),
+            QueryPair(name: "X-Amz-Expires", value: expires.string()),
+            QueryPair(name: "X-Amz-SignedHeaders", value: request.signed_headers())
+        ];
+        match credentials.token() {
+            case Maybe.some(token): pairs + [QueryPair(name: "X-Amz-Security-Token", value: token)];
+            case Maybe.none: pairs;
+        }
+    }
+
+    // The query of a presigned URL for request: its own pairs, the X-Amz-*
+    // pairs and X-Amz-Signature last. expires is in seconds, 1 to 604800.
+    presigned_query(request is CanonicalRequest, time is SigningTime, expires is int) is string {
+        confirm expires >= 1 && expires <= 604800
+            else throw InvalidPresign.expiry(expires);
+        let signed = request.queried(self.presigning(request, time, expires));
+        signed.query_string() + "&X-Amz-Signature=" + self.signature(signed, time);
+    }
+}
+
+// A presigned URL cannot be made as asked.
+enum InvalidPresign is Error = (
+    // The expiry, in seconds, is outside 1..604800 (seven days).
+    expiry(seconds is int)
+);
+
+test "SigV4 encoding keeps only the unreserved bytes; a path keeps its slashes" {
+    test.is(AwsEncoded("a b/c~d").string(), "a%20b%2Fc~d");
+    test.is(AwsEncoded("\u{fc}+=").string(), "%C3%BC%2B%3D");
+    test.is(AwsPathEncoded("/bucket/a b/\u{1234}").string(), "/bucket/a%20b/%E1%88%B4");
+}
+
+test "a signing time keeps whole seconds in both spellings" {
+    let time = SigningTime(Instant(Duration(seconds: rat(1440938160999, 1000))));
+    test.is(time.stamp(), "20150830T123600Z");
+    test.is(time.day(), "20150830");
+    test.is(time.instant().string(), "2015-08-30T12:36:00Z");
+}
+
+test "a canonical request sorts its query by encoded name, then value, and joins repeated fields" {
+    let request = CanonicalRequest(
+        method: "GET",
+        path: "/",
+        query: [
+            QueryPair(name: "b", value: "2"),
+            QueryPair(name: "a-b", value: "1"),
+            QueryPair(name: "a", value: "z"),
+            QueryPair(name: "a", value: "y")
+        ],
+        headers: [
+            Header(name: "X-B", value: " one  two "),
+            Header(name: "Host", value: "h"),
+            Header(name: "x-b", value: "three")
+        ],
+        payload: EMPTY_PAYLOAD
+    );
+    test.is(request.query_string(), "a=y&a=z&a-b=1&b=2");
+    test.is(request.signed_headers(), "host;x-b");
+    test.text(
+        request.string(),
+        "GET\n/\na=y&a=z&a-b=1&b=2\nhost:h\nx-b:one two,three\n\nhost;x-b\n" + EMPTY_PAYLOAD
+    );
+}
+
+test "credentials hide their key id, secret and token" {
+    let short = Credentials(access_key: "id", secret_key: "s");
+    test.is(short.string(), "Credentials(access key ..., secret redacted)");
+    test.is(short.token(), Maybe<string>.none);
+    let scope = SigningScope(
+        time: SigningTime(Instant(Duration(seconds: 0.rat()))),
+        region: "r",
+        service: "s3"
+    );
+    test.is(short.credential(scope), "id/19700101/r/s3/aws4_request");
+}
