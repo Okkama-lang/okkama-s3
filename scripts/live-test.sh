@@ -8,7 +8,7 @@
 #     scripts/live-test.sh            # MinIO, then the Versity S3 Gateway
 #     scripts/live-test.sh minio      # one of them
 #
-# Needs Docker, curl, rsync, and okkama and blade (0.7.2) on PATH.
+# Needs Docker, curl, rsync, and okkama and blade (0.7.5) on PATH.
 set -euo pipefail
 here="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$here"
