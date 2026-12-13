@@ -72,7 +72,7 @@ Blade project against MinIO and against the Versity gateway, and compares its ou
 those files, byte for byte.
 
 <!-- quickstart:begin -->
-```okkama
+```typescript
 module quickstart;
 
 import "pkg/s3/src/s3" take ObjectStorage, TextPayload, ObjectInfo;
@@ -151,7 +151,7 @@ scripts/s3-server.sh stop minio
 
 ### Storage and buckets
 
-```okkama,ignore
+```typescript
 let storage = ObjectStorage(
     endpoint: "https://s3.example.test",          // scheme, host, port (and an optional base path)
     credentials: EnvironmentCredentials().credentials(),
